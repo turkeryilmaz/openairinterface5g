@@ -376,6 +376,7 @@ check_install_additional_tools (){
         iperf3 \
         libforms-bin \
         libforms-dev \
+        libglfw3-dev \
         libxft-dev \
         libpcre2-dev \
         libssh-dev \
