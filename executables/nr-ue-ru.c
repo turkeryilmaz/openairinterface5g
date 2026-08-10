@@ -13,6 +13,8 @@
 #include "openair1/PHY/phy_extern_nr_ue.h"
 #include "common/utils/time_manager/time_manager.h"
 
+#include <errno.h>
+
 /* NR UE RU configuration section name */
 #define CONFIG_STRING_NRUE_RU_LIST "RUs"
 
@@ -510,7 +512,12 @@ radio_gain_sample_context_t nrue_ru_sample_context(PHY_VARS_NR_UE *UE, int64_t f
   return radio_gain_device_samples(dev, raw_first, raw_end);
 }
 
-int nrue_ru_read(PHY_VARS_NR_UE *UE, openair0_timestamp_t *ptimestamp, void **buff, int nsamps, int num_antennas)
+int nrue_ru_read(PHY_VARS_NR_UE *UE,
+                 openair0_timestamp_t *ptimestamp,
+                 void **buff,
+                 int nsamps,
+                 int num_antennas,
+                 nr_ue_tx_deadline_anchor_t *deadline_anchor)
 {
   openair0_device_t *dev = &nrue_rus.openair0_dev[UE->rf_map.card];
   nrUE_RU_params_t *ru = nrue_rus.cfg + UE->rf_map.card;
@@ -576,6 +583,12 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE, openair0_timestamp_t *ptimestamp, void **bu
       pthread_cond_broadcast(&rd->cread);
     ret = pthread_mutex_unlock(&rd->mread);
     AssertFatal(!ret, "errno: %s\n", strerror(ret));
+    // With a shared device, measure from the time this UE received its own samples.
+    if (deadline_anchor) {
+      struct timespec now;
+      const int status = clock_gettime(CLOCK_MONOTONIC, &now);
+      *deadline_anchor = nr_ue_tx_deadline_make_anchor(*ptimestamp, nsamps, status == 0 ? &now : NULL, status == 0 ? 0 : errno);
+    }
     return nsamps;
   } else {
     // rfsim: as above, the gNB sends the samples we read only after receiving our TX up to about the same time, and the
@@ -590,6 +603,9 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE, openair0_timestamp_t *ptimestamp, void **bu
                                           100);
     openair0_timestamp_t tmp_timestamp;
     ret = dev->trx_read_func(dev, &tmp_timestamp, buff, nsamps, num_antennas);
+    struct timespec monotonic_time = {0};
+    const int clock_status = deadline_anchor == NULL ? 0 : clock_gettime(CLOCK_MONOTONIC, &monotonic_time);
+    const int clock_error = clock_status == 0 ? 0 : errno;
     rd->last_ts = tmp_timestamp + ret;
     nrue_ru_count_time(UE->rf_map.card, ret);
     if (!dev->firstTS_initialized) {
@@ -597,6 +613,8 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE, openair0_timestamp_t *ptimestamp, void **bu
       dev->firstTS_initialized = true;
     }
     *ptimestamp = tmp_timestamp - dev->firstTS;
+    if (deadline_anchor != NULL)
+      *deadline_anchor = nr_ue_tx_deadline_make_anchor(*ptimestamp, ret, clock_status == 0 ? &monotonic_time : NULL, clock_error);
   }
 
   return ret;
