@@ -80,7 +80,7 @@ bool tap_config(const char* ifname);
  * \param[in] ifname name of the interface, its index gives the table
  * \param[in] ipv4 IPv4 address of the UE
  */
-void setup_ue_ipv4_route(const char *ifname, const char *ipv4);
+bool setup_ue_ipv4_route(const char *ifname, const char *ipv4);
 
 /*!
  * \brief This function allocates a TUN or TAP interface

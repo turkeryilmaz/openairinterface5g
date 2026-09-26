@@ -355,14 +355,14 @@ bool tap_config(const char* ifname)
   return success;
 }
 
-void setup_ue_ipv4_route(const char *ifname, const char *ipv4)
+bool setup_ue_ipv4_route(const char *ifname, const char *ipv4)
 {
   /* One table per interface, numbered from its index: the index is unique on the host, while the UE instance and the
      PDU session ID are unique in one UE process only, and several UE processes can run on one host */
   const unsigned int ifindex = if_nametoindex(ifname);
   if (ifindex == 0) {
     LOG_E(UTIL, "No interface %s for the IPv4 policy routing of %s\n", ifname, ipv4);
-    return;
+    return false;
   }
   const int table_id = 100000 + ifindex;
 
@@ -389,9 +389,9 @@ void setup_ue_ipv4_route(const char *ifname, const char *ipv4)
 
   if (res < 0 || res >= sizeof(command_line)) {
     LOG_E(UTIL, "Could not create ip rule/route commands string\n");
-    return;
+    return false;
   }
-  background_system(command_line);
+  return background_system(command_line) == 0;
 }
 
 int tun_generate_ifname(char *ifname, const char *ifprefix, int instance_id)
