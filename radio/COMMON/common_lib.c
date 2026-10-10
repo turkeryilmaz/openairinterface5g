@@ -19,6 +19,7 @@
 #include "assertions.h"
 #include "common/utils/load_module_shlib.h"
 #include "common/utils/LOG/log.h"
+#include "common/utils/LOG/flight_recorder.h"
 #include "executables/softmodem-common.h"
 #include "common/config/config_paramdesc.h"
 #include "common/config/config_userapi.h"
@@ -278,6 +279,14 @@ static void reorder_flush(nrue_ru_write_t nrue_ru_write,
       flags = start && end ? TX_BURST_START_AND_END : start ? TX_BURST_START : end ? TX_BURST_END : TX_BURST_MIDDLE;
     }
     reorder_clear(ctx, ctx->nextTS + len); // samples that no writer wrote are zeros
+    if (flight_recorder_enabled())
+      flight_recorder_emit(FLIGHT_EVENT_RADIO_TX_REORDER,
+                           device->type,
+                           ctx->nextTS,
+                           len,
+                           flags,
+                           active || IS_SOFTMODEM_RFSIM ? 2 : 4,
+                           ctx->nextTS);
     if (active || IS_SOFTMODEM_RFSIM) {
       void *ptr[nbAnt];
       for (int a = 0; a < nbAnt; a++)
@@ -332,6 +341,8 @@ int openair0_write_reorder_common(nrue_ru_write_t nrue_ru_write,
   AssertFatal(nsamps <= ctx->sz, "write of %d samples larger than the reorder ring (%d)\n", nsamps, ctx->sz);
 
   AssertFatal(writer >= 0 && writer < nb_writers, "invalid writer %d of %d\n", writer, nb_writers);
+  if (flight_recorder_enabled())
+    flight_recorder_emit(FLIGHT_EVENT_RADIO_TX_REORDER, device->type, timestamp, nsamps, flags, 0, 0);
   pthread_mutex_lock(&ctx->mutex_store);
   reorder_init_writers(ctx, nb_writers);
   if (!ctx->initDone) {
@@ -449,7 +460,9 @@ int openair0_write_reorder(openair0_device_t *device, openair0_timestamp_t times
 
 void openair0_write_reorder_clear_context(openair0_device_t *device)
 {
-  LOG_W(HW, "received write reorder clear context\n");
+  LOG_I(HW, "received write reorder clear context\n");
+  if (flight_recorder_enabled())
+    flight_recorder_emit(FLIGHT_EVENT_RADIO_TX_REORDER, device->type, 0, 0, 0, 5, 0);
   re_order_t *ctx = &device->reOrder;
   pthread_mutex_lock(&ctx->mutex_store);
   if (ctx->initDone) {
