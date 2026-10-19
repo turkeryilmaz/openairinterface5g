@@ -292,6 +292,7 @@ typedef struct {
   int sz;
   int grain;
   uint64_t last_ts;
+  bool stopped; // protected by mread, wakes every client on an incomplete read
 } read_data_t;
 
 typedef struct {

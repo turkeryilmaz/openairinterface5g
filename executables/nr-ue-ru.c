@@ -14,6 +14,15 @@
 #include "common/utils/time_manager/time_manager.h"
 
 #include <errno.h>
+#include <signal.h>
+#include <stdatomic.h>
+
+static _Atomic bool radio_failed;
+
+bool nrue_ru_failed(void)
+{
+  return atomic_load_explicit(&radio_failed, memory_order_acquire);
+}
 
 /* NR UE RU configuration section name */
 #define CONFIG_STRING_NRUE_RU_LIST "RUs"
@@ -512,6 +521,31 @@ radio_gain_sample_context_t nrue_ru_sample_context(PHY_VARS_NR_UE *UE, int64_t f
   return radio_gain_device_samples(dev, raw_first, raw_end);
 }
 
+static int nrue_ru_read_failed(PHY_VARS_NR_UE *UE,
+                               openair0_device_t *dev,
+                               openair0_timestamp_t tmp_timestamp,
+                               int nsamps,
+                               int ret,
+                               nr_ue_tx_deadline_anchor_t *deadline_anchor)
+{
+  // A discontinuous receive buffer must never reach synchronization, scope or
+  // PHY processing. Let the main thread stop the radio and join its workers.
+  if (!oai_exit && !radio_gain_device_tx_cancelled(ret) && !atomic_exchange_explicit(&radio_failed, true, memory_order_acq_rel)) {
+    LOG_E(HW, "RX returned %d of %d samples on radio %d; requesting coordinated shutdown\n", ret, nsamps, UE->rf_map.card);
+    flight_recorder_emit(FLIGHT_EVENT_UE_RADIO_STOP,
+                         UE->rf_map.card,
+                         1,
+                         nsamps,
+                         ret,
+                         ret > 0 ? tmp_timestamp : INT64_MIN,
+                         dev->firstTS_initialized);
+    (void)kill(getpid(), SIGTERM);
+  }
+  if (deadline_anchor)
+    *deadline_anchor = (nr_ue_tx_deadline_anchor_t){.error_code = EIO};
+  return -ESHUTDOWN;
+}
+
 int nrue_ru_read(PHY_VARS_NR_UE *UE,
                  openair0_timestamp_t *ptimestamp,
                  void **buff,
@@ -530,8 +564,12 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE,
     pthread_mutex_lock(&rd->mread);
     // the ring holds one frame: only the clients at the oldest timestamp read, the others wait for them
     uint64_t min;
-    while ((min = oldest_client_timestamp(rd, ru->nb_clients)) != rd->last_timestamp[this_ue])
+    while (!rd->stopped && (min = oldest_client_timestamp(rd, ru->nb_clients)) != rd->last_timestamp[this_ue])
       pthread_cond_wait(&rd->cread, &rd->mread);
+    if (rd->stopped) {
+      pthread_mutex_unlock(&rd->mread);
+      return -ESHUTDOWN;
+    }
     LOG_D(PHY, "read for ue %d of %d samples, this ue is the oldest\n", this_ue, nsamps);
     // acquire enough blocks to be above the need end
     while (rd->last_ts < rd->last_timestamp[this_ue] + nsamps) {
@@ -548,13 +586,18 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE,
                                             UE->frame_parms.nb_antennas_tx,
                                             rd->last_ts + rd->grain - dev->firstTS,
                                             100);
-      openair0_timestamp_t tmp_timestamp;
+      openair0_timestamp_t tmp_timestamp = 0;
       void *tmp[ru->nb_rx];
       for (int i = 0; i < ru->nb_rx; i++)
         tmp[i] = rd->rxbuf[i] + (rd->last_ts % rd->sz);
       const bool first = !rd->last_ts;
       ret = dev->trx_read_func(dev, &tmp_timestamp, tmp, rd->grain, num_antennas);
-      AssertFatal(ret == rd->grain, "read from rf board failed %d", ret);
+      if (ret != rd->grain) {
+        rd->stopped = true;
+        pthread_cond_broadcast(&rd->cread);
+        pthread_mutex_unlock(&rd->mread);
+        return nrue_ru_read_failed(UE, dev, tmp_timestamp, rd->grain, ret, deadline_anchor);
+      }
       nrue_ru_count_time(UE->rf_map.card, ret);
       if (first) // the first grain was read at index 0: move it where its timestamp belongs
         for (int i = 0; i < ru->nb_rx; i++)
@@ -601,8 +644,10 @@ int nrue_ru_read(PHY_VARS_NR_UE *UE,
                                           UE->frame_parms.nb_antennas_tx,
                                           rd->last_ts + nsamps - dev->firstTS,
                                           100);
-    openair0_timestamp_t tmp_timestamp;
+    openair0_timestamp_t tmp_timestamp = 0;
     ret = dev->trx_read_func(dev, &tmp_timestamp, buff, nsamps, num_antennas);
+    if (ret != nsamps)
+      return nrue_ru_read_failed(UE, dev, tmp_timestamp, nsamps, ret, deadline_anchor);
     struct timespec monotonic_time = {0};
     const int clock_status = deadline_anchor == NULL ? 0 : clock_gettime(CLOCK_MONOTONIC, &monotonic_time);
     const int clock_error = clock_status == 0 ? 0 : errno;
