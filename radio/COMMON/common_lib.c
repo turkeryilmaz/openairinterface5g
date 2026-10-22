@@ -279,7 +279,7 @@ static void reorder_flush(nrue_ru_write_t nrue_ru_write,
       flags = start && end ? TX_BURST_START_AND_END : start ? TX_BURST_START : end ? TX_BURST_END : TX_BURST_MIDDLE;
     }
     reorder_clear(ctx, ctx->nextTS + len); // samples that no writer wrote are zeros
-    if (flight_recorder_enabled())
+    if (flight_recorder_enabled() && flight_recorder_sample(FLIGHT_SAMPLE_TX_REORDER, ctx->nextTS, false))
       flight_recorder_emit(FLIGHT_EVENT_RADIO_TX_REORDER,
                            device->type,
                            ctx->nextTS,
@@ -341,7 +341,7 @@ int openair0_write_reorder_common(nrue_ru_write_t nrue_ru_write,
   AssertFatal(nsamps <= ctx->sz, "write of %d samples larger than the reorder ring (%d)\n", nsamps, ctx->sz);
 
   AssertFatal(writer >= 0 && writer < nb_writers, "invalid writer %d of %d\n", writer, nb_writers);
-  if (flight_recorder_enabled())
+  if (flight_recorder_enabled() && flight_recorder_sample(FLIGHT_SAMPLE_TX_REORDER, timestamp, false))
     flight_recorder_emit(FLIGHT_EVENT_RADIO_TX_REORDER, device->type, timestamp, nsamps, flags, 0, 0);
   pthread_mutex_lock(&ctx->mutex_store);
   reorder_init_writers(ctx, nb_writers);
