@@ -710,7 +710,7 @@ static void check_accepted_rar_power_control(bool managed)
   mac.ra.cfra = false;
   mac.ra.ra_PreambleIndex = 7;
   mac.ra.ra_rnti = 0x47;
-  mac.ra.prach_resources.ra_preamble_rx_target_power = -70;
+  mac.ra.preambleReceivedTargetPower_config = -70;
   mac.ra.prach_resources.preamble_power_ramping_cnt = 1;
   mac.ra.prach_resources.preamble_power_ramping_step = 2;
   mac.f_b_f_c = -17;

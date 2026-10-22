@@ -419,7 +419,7 @@ TEST(pusch_power_control, pusch_power_control_msg3)
                             start_prb);
 
   int preambleReceivedTargetPower = -96;
-  mac.ra.prach_resources.ra_preamble_rx_target_power = preambleReceivedTargetPower;
+  mac.ra.preambleReceivedTargetPower_config = preambleReceivedTargetPower;
 
   int power = get_pusch_tx_power_ue(&mac,
                                     num_rb,
@@ -436,7 +436,7 @@ TEST(pusch_power_control, pusch_power_control_msg3)
                                     false);
   EXPECT_EQ(power, -84);
   EXPECT_LT(power, P_CMAX);
-  mac.ra.prach_resources.ra_preamble_rx_target_power -= 2;
+  mac.ra.preambleReceivedTargetPower_config -= 2;
 
   int reduced_power = get_pusch_tx_power_ue(&mac,
                                             num_rb,
@@ -583,7 +583,7 @@ TEST(pusch_power_control, pusch_power_control_state_initialization)
   int delta_pusch = 0;
   bool is_rar_tx_retx = true;
   int preambleReceivedTargetPower = -96;
-  mac.ra.prach_resources.ra_preamble_rx_target_power = preambleReceivedTargetPower;
+  mac.ra.preambleReceivedTargetPower_config = preambleReceivedTargetPower;
 
   get_pusch_tx_power_ue(&mac,
                         num_rb,
