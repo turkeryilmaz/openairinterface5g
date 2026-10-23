@@ -24,7 +24,8 @@ bool nr_prach_waveform_key_equal(const nr_prach_waveform_key_t *a, const nr_prac
 {
   return a != NULL && b != NULL && a->sequence_length == b->sequence_length && a->root_sequence_index == b->root_sequence_index
          && a->num_root_sequences == b->num_root_sequences && a->restricted_set == b->restricted_set && a->ncs == b->ncs
-         && a->dftlen == b->dftlen && a->frequency_start == b->frequency_start && a->amplitude == b->amplitude;
+         && a->dftlen == b->dftlen && a->frequency_start == b->frequency_start && a->amplitude == b->amplitude
+         && a->frequency_domain == b->frequency_domain;
 }
 
 bool nr_prach_lut_config_equal(const nr_prach_lut_config_t *a, const nr_prach_lut_config_t *b)

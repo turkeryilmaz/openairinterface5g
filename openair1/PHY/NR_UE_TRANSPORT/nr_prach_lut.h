@@ -8,7 +8,7 @@
 
 #include "common/platform_types.h"
 
-/* Only quantities affecting the IDFT body; CP, repetitions and slot placement are separate. */
+/* Inputs that determine a stored preamble. Slot placement, prefix and repetitions are applied at transmission. */
 typedef struct {
   int sequence_length;
   int root_sequence_index;
@@ -18,6 +18,7 @@ typedef struct {
   int dftlen;
   int frequency_start;
   int amplitude;
+  bool frequency_domain;
 } nr_prach_waveform_key_t;
 
 #define NR_PRACH_LUT_MAX_KEYS 16 /* up to eight FD occasions and two formats */
@@ -36,7 +37,7 @@ extern "C" {
 bool nr_prach_waveform_key_equal(const nr_prach_waveform_key_t *a, const nr_prach_waveform_key_t *b);
 
 /* roots are private to the caller and computed with compute_nr_prach_seq().
- * Returns the waveform power, or -1 for an unsupported transform/root span. */
+ * Returns time-domain power, zero for frequency-domain bins, or -1 on failure. */
 int32_t nr_prach_generate_waveform(const nr_prach_waveform_key_t *key,
                                    uint8_t preamble_index,
                                    const c16_t roots[64][839],

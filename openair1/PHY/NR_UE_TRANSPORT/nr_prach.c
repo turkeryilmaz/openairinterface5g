@@ -23,14 +23,27 @@
 
 #include "nr_prach_lut.h"
 
-static int32_t nr_prach_generate(const nr_prach_waveform_key_t *key,
-                                   uint8_t preamble_index,
-                                   const c16_t roots[64][839],
-                                   c16_t *prach,
-                                   bool frequency_domain)
+/* Preparation must not abort for a transform unavailable in this build. */
+static bool prach_idft_supported(int dftlen)
+{
+#define PRACH_IDFT_CASE(size) case size:
+  switch (dftlen) {
+    FOREACH_IDFTSZ(PRACH_IDFT_CASE)
+    return true;
+    default:
+      return false;
+  }
+#undef PRACH_IDFT_CASE
+}
+
+/* Fill the frequency bins used by the UE transform and by the external Low-PHY. */
+static int prach_generate_bins(const nr_prach_waveform_key_t *key,
+                               uint8_t preamble_index,
+                               const c16_t roots[64][839],
+                               c16_t *prachF)
 {
   const int prach_sequence_length = key->sequence_length;
-  const int N_ZC = prach_sequence_length == 0 ? 839 : 139;
+  const int N_ZC = prach_sequence_length ? 139 : 839;
   const int NCS = key->ncs;
   const int rootSequenceIndex = key->root_sequence_index;
   const int restricted_set = key->restricted_set;
@@ -39,15 +52,6 @@ static int32_t nr_prach_generate(const nr_prach_waveform_key_t *key,
   int k = key->frequency_start;
   if (preamble_index >= 64 || NCS < 0 || NCS >= N_ZC || k < 0 || k >= dftlen || restricted_set > 1 || (restricted_set && NCS == 0))
     return -1;
-    /* Preparation must not abort for a transform unavailable in this build. */
-#define PRACH_IDFT_CASE(size) case size:
-  switch (dftlen) {
-    FOREACH_IDFTSZ(PRACH_IDFT_CASE)
-    break;
-    default:
-      return -1;
-  }
-#undef PRACH_IDFT_CASE
   // First compute physical root sequence
   /************************************************************************
   * 4G and NR NCS tables are slightly different and depend on prach format
@@ -135,31 +139,19 @@ static int32_t nr_prach_generate(const nr_prach_waveform_key_t *key,
     return -1;
   const c16_t *Xu = roots[preamble_offset - first_nonzero_root_idx];
 
-  {
-    c16_t prachF[dftlen] __attribute__((aligned(32)));
-    memset(prachF, 0, sizeof(prachF));
-    for (int offset = 0, offset2 = 0; offset < N_ZC; offset++, offset2 += preamble_shift) {
-      if (offset2 >= N_ZC)
-        offset2 -= N_ZC;
-      const c16_t Xu_t = c16xmulConstShift(Xu[offset], tx_amp, 15);
-      const double w = 2 * M_PI * (double)offset2 / N_ZC;
-      const c16_t ru = {.r = (int16_t)(floor(INT16_MAX * cos(w))), .i = (int16_t)(floor(INT16_MAX * sin(w)))};
-      const c16_t p = c16mulShift(Xu_t, ru, 15);
-      prachF[k++] = p;
-      if (k == dftlen)
-        k = 0;
-    }
-
-    if (frequency_domain) {
-      memcpy(prach, prachF, dftlen * sizeof(*prach));
-      return 0;
-    }
-    // This is after cyclic prefix
-    const idft_size_idx_t idft_size = get_idft(dftlen);
-    idft(idft_size, (int16_t *)prachF, (int16_t *)prach, 1);
+  memset(prachF, 0, dftlen * sizeof(*prachF));
+  for (int offset = 0, offset2 = 0; offset < N_ZC; offset++, offset2 += preamble_shift) {
+    if (offset2 >= N_ZC)
+      offset2 -= N_ZC;
+    const c16_t Xu_t = c16xmulConstShift(Xu[offset], tx_amp, 15);
+    const double w = 2 * M_PI * (double)offset2 / N_ZC;
+    const c16_t ru = {.r = (int16_t)(floor(INT16_MAX * cos(w))), .i = (int16_t)(floor(INT16_MAX * sin(w)))};
+    const c16_t p = c16mulShift(Xu_t, ru, 15);
+    prachF[k++] = p;
+    if (k == dftlen)
+      k = 0;
   }
-
-  return signal_energy((int *)prach, min(256, dftlen));
+  return 0;
 }
 
 int32_t nr_prach_generate_waveform(const nr_prach_waveform_key_t *key,
@@ -167,7 +159,17 @@ int32_t nr_prach_generate_waveform(const nr_prach_waveform_key_t *key,
                                    const c16_t roots[64][839],
                                    c16_t *prach)
 {
-  return nr_prach_generate(key, preamble_index, roots, prach, false);
+  if (key->frequency_domain)
+    return prach_generate_bins(key, preamble_index, roots, prach);
+  if (!prach_idft_supported(key->dftlen))
+    return -1;
+  c16_t prachF[key->dftlen] __attribute__((aligned(32)));
+  if (prach_generate_bins(key, preamble_index, roots, prachF) < 0)
+    return -1;
+
+  const idft_size_idx_t idft_size = get_idft(key->dftlen);
+  idft(idft_size, (int16_t *)prachF, (int16_t *)prach, 1);
+  return signal_energy((int *)prach, min(256, key->dftlen));
 }
 
 static void prach_dimensions(const NR_DL_FRAME_PARMS *fp,
@@ -185,7 +187,7 @@ static void prach_dimensions(const NR_DL_FRAME_PARMS *fp,
     AssertFatal(prach_fmt_id >= 0 && prach_fmt_id <= 3, "Unknown PRACH format ID %d for sequence length 839\n", prach_fmt_id);
     const int ncp[4] = {3168, 21024, 4688, 3168};
     const int dft[4] = {24576, 24576, 24576, 6144};
-     Ncp = ncp[prach_fmt_id];
+    Ncp = ncp[prach_fmt_id];
     dftlen = dft[prach_fmt_id];
   } else {
     AssertFatal(prach_fmt_id >= 4 && prach_fmt_id <= 10, "Unknown PRACH format ID %d\n", prach_fmt_id);
@@ -275,7 +277,8 @@ static nr_prach_waveform_key_t prach_waveform_key(const NR_DL_FRAME_PARMS *fp,
                                                   const fapi_nr_config_request_t *config,
                                                   const fapi_nr_ul_config_prach_pdu *pdu,
                                                   int16_t amplitude,
-                                                  int dftlen)
+                                                  int dftlen,
+                                                  bool frequency_domain)
 {
   const fapi_nr_prach_config_t *prach = &config->prach_config;
   const fapi_nr_num_prach_fd_occasions_t *fd = &prach->num_prach_fd_occasions_list[pdu->num_ra];
@@ -291,10 +294,11 @@ static nr_prach_waveform_key_t prach_waveform_key(const NR_DL_FRAME_PARMS *fp,
                                    .ncs = pdu->num_cs,
                                    .dftlen = dftlen,
                                    .frequency_start = k,
-                                   .amplitude = amplitude};
+                                   .amplitude = amplitude,
+                                   .frequency_domain = frequency_domain};
 }
 
-nr_prach_lut_config_t nr_ue_prach_lut_config(const PHY_VARS_NR_UE *ue)
+nr_prach_lut_config_t nr_ue_prach_lut_config(const PHY_VARS_NR_UE *ue, bool frequency_domain)
 {
   const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const fapi_nr_prach_config_t *prach = &ue->nrUE_config.prach_config;
@@ -316,7 +320,7 @@ nr_prach_lut_config_t nr_ue_prach_lut_config(const PHY_VARS_NR_UE *ue)
                                                  .prach_format = format,
                                                  .restricted_set = prach->restricted_set_config,
                                                  .num_cs = preparation->ncs[f]};
-        const nr_prach_waveform_key_t key = prach_waveform_key(fp, &ue->nrUE_config, &pdu, AMP, dftlen);
+        const nr_prach_waveform_key_t key = prach_waveform_key(fp, &ue->nrUE_config, &pdu, AMP, dftlen, frequency_domain);
         bool duplicate = false;
         for (unsigned i = 0; i < config.num_keys; i++)
           duplicate |= nr_prach_waveform_key_equal(&config.keys[i], &key);
@@ -346,19 +350,19 @@ static void place_prach(c16_t *out, const c16_t *body, int dftlen, int ncp, int 
   }
 }
 
-/* Keep large scratch buffers and root generation entirely on the miss path. */
-static int32_t generate_uncached_prach(const nr_prach_waveform_key_t *key, uint8_t preamble, c16_t *out, int ncp, int format)
+/* Standalone PHY callers can generate one preamble without preparing a table. */
+static int32_t generate_uncached_prach(const nr_prach_waveform_key_t *key, uint8_t preamble, c16_t *out)
 {
   c16_t roots[64][839] __attribute__((aligned(32)));
-  c16_t body[key->dftlen] __attribute__((aligned(32)));
   const int nzc = key->sequence_length == 0 ? 839 : 139;
   int num_roots = key->num_root_sequences;
   if (!key->restricted_set && key->ncs >= 0 && key->ncs < nzc)
-    num_roots = key->ncs == 0 ? preamble + 1 : preamble / (nzc / key->ncs) + 1;
+    num_roots = min(num_roots, key->ncs == 0 ? preamble + 1 : preamble / (nzc / key->ncs) + 1);
   compute_nr_prach_seq(key->sequence_length, num_roots, key->root_sequence_index, roots);
-  const int32_t power = nr_prach_generate_waveform(key, preamble, roots, body);
+  c16_t row[key->dftlen] __attribute__((aligned(32)));
+  const int32_t power = nr_prach_generate_waveform(key, preamble, roots, row);
   AssertFatal(power >= 0, "Unsupported PRACH waveform configuration\n");
-  place_prach(out, body, key->dftlen, ncp, format);
+  memcpy(out, row, key->dftlen * sizeof(*out));
   return power;
 }
 
@@ -404,7 +408,8 @@ bool nr_ue_select_prach_waveform(PHY_VARS_NR_UE *ue, uint8_t gNB_id, uint8_t slo
                    slot,
                    &dftlen,
                    &ncp);
-  const nr_prach_waveform_key_t key = prach_waveform_key(&ue->frame_parms, &ue->nrUE_config, pdu, amplitude, dftlen);
+  const nr_prach_waveform_key_t key =
+      prach_waveform_key(&ue->frame_parms, &ue->nrUE_config, pdu, amplitude, dftlen, ue->fd_ifdevice != NULL);
   if (!nr_prach_lut_copy(ue->prach_lut,
                          &key,
                          pdu->ra_PreambleIndex,
@@ -419,53 +424,21 @@ bool nr_ue_select_prach_waveform(PHY_VARS_NR_UE *ue, uint8_t gNB_id, uint8_t slo
   return true;
 }
 
-int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData)
+int32_t nr_ue_prepare_prach_waveform(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp)
 {
   NR_UE_PRACH *prach = ue->prach_vars[gNB_id];
   const fapi_nr_ul_config_prach_pdu *pdu = &prach->prach_pdu;
   LOG_I(PHY, "PRACH [UE %d] in frame.slot %d.%d, preambleIndex = %d\n", ue->Mod_id, frame, slot, pdu->ra_PreambleIndex);
-  int dftlen, ncp, prach_start;
-  int32_t power;
   const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
-  if (ue->fd_ifdevice) {
-    fapi_nr_prach_config_t *config = &ue->nrUE_config.prach_config;
-    if (!config->root_seq_computed) {
-      const fapi_nr_num_prach_fd_occasions_t *occasion = &config->num_prach_fd_occasions_list[pdu->num_ra];
-      compute_nr_prach_seq(config->prach_sequence_length,
-                           occasion->num_root_sequences,
-                           occasion->prach_root_sequence_index,
-                           ue->X_u);
-      config->root_seq_computed = 1;
-    }
-    prach_dimensions(fp, config->prach_sequence_length, config->prach_sub_c_spacing, pdu->prach_format,
-                     pdu->prach_start_symbol, slot, &dftlen, &ncp);
-    const nr_prach_waveform_key_t key = prach_waveform_key(fp, &ue->nrUE_config, pdu, tx_amp, dftlen);
-    c16_t prachF[dftlen] __attribute__((aligned(32)));
-    const int32_t result = nr_prach_generate(&key, pdu->ra_PreambleIndex, ue->X_u, prachF, true);
-    AssertFatal(result >= 0, "Unsupported PRACH waveform configuration\n");
-    prach_start = prach_start_sample(fp, pdu, slot);
-    ue->fd_ifdevice->write_prach(ue->fd_ifdevice, frame, slot, prachF, dftlen, ncp, prach_start, prach_repetitions[pdu->prach_format]);
-    return 0;
-  }
-  /* The TX slots of a PRACH are not OFDM modulated: clear them, or the samples written in this buffer the last time,
-   * often the previous PRACH of this UE in another occasion of the slot, would be transmitted again */
-  const int prach_slots = pdu->prach_format < 4 ? get_long_prach_dur(pdu->prach_format, fp->numerology_index) : 1;
-  int slots_len = 0;
-  for (int s = 0; s < prach_slots; s++)
-    slots_len += get_samples_per_slot((slot + s) % fp->slots_per_frame, fp);
-  for (int aa = 0; aa < fp->nb_antennas_tx; aa++)
-    memset(txData[aa], 0, slots_len * sizeof(*txData[aa]));
-
+  nr_ue_fd_ifdevice_t *fd_ifdevice = ue->fd_ifdevice;
+  DevAssert(pdu->prach_format < sizeofArray(prach_repetitions));
+  const int repetitions = prach_repetitions[pdu->prach_format];
+  int dftlen = prach->waveform_length;
+  int ncp = prach->prefix_length;
+  int prach_start = prach->waveform_start;
+  int32_t power = prach->waveform_power;
   const bool cached = prach->waveform_ready;
-  if (cached) {
-    dftlen = prach->waveform_length;
-    ncp = prach->prefix_length;
-    prach_start = prach->waveform_start;
-    place_prach(txData[0] + prach_start, prach->waveform, dftlen, ncp, pdu->prach_format);
-    power = prach->waveform_power;
-  } else {
-    /* Standalone PHY simulators do not use the MAC/RRC preparation handoff. */
-    const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  if (!cached) {
     const fapi_nr_prach_config_t *config = &ue->nrUE_config.prach_config;
     prach_dimensions(fp,
                      config->prach_sequence_length,
@@ -475,17 +448,33 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
                      slot,
                      &dftlen,
                      &ncp);
-    const nr_prach_waveform_key_t key = prach_waveform_key(fp, &ue->nrUE_config, pdu, tx_amp, dftlen);
     prach_start = prach_start_sample(fp, pdu, slot);
-    power = generate_uncached_prach(&key, pdu->ra_PreambleIndex, txData[0] + prach_start, ncp, pdu->prach_format);
+    const nr_prach_waveform_key_t key = prach_waveform_key(fp, &ue->nrUE_config, pdu, tx_amp, dftlen, fd_ifdevice != NULL);
+    DevAssert(dftlen <= sizeofArray(prach->waveform));
+    power = generate_uncached_prach(&key, pdu->ra_PreambleIndex, prach->waveform);
   }
-  c16_t *const prach_output = txData[0] + prach_start;
-  const uint64_t sample_count = ncp + (uint64_t)dftlen * prach_repetitions[pdu->prach_format];
+  if (fd_ifdevice) {
+    fd_ifdevice->write_prach(fd_ifdevice, frame, slot, prach->waveform, dftlen, ncp, prach_start, repetitions);
+    return 0;
+  }
+
+  const uint64_t sample_count = ncp + (uint64_t)dftlen * repetitions;
+  prach->tx_waveform_length = 0;
+  if (sample_count > sizeofArray(prach->tx_waveform)) {
+    radio_gain_device_reject_tx(frame, slot, FLIGHT_UE_TX_CHANNEL_PRACH, RADIO_TX_REJECT_SPAN);
+    return -1;
+  }
+  c16_t *const prach_output = prach->tx_waveform;
+  place_prach(prach_output, prach->waveform, dftlen, ncp, pdu->prach_format);
+  prach->waveform_start = prach_start;
+  prach->tx_waveform_length = sample_count;
   if (radio_gain_device_tx_selected()) {
     if (sample_count > UINT32_MAX)
       radio_gain_device_reject_tx(frame, slot, 1, RADIO_TX_REJECT_SPAN);
-    else if (!radio_gain_device_apply_tx(prach_output, sample_count, pdu->prach_tx_power, frame, slot, 1))
+    else if (!radio_gain_device_apply_tx(prach_output, sample_count, pdu->prach_tx_power, frame, slot, 1)) {
       radio_gain_device_reject_tx(frame, slot, 1, RADIO_TX_REJECT_PROFILE);
+      return -1;
+    }
   }
   if (flight_recorder_enabled()) {
     flight_recorder_emit(FLIGHT_EVENT_UE_PRACH_SPAN,
@@ -497,5 +486,27 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
                          dftlen);
     flight_recorder_emit(FLIGHT_EVENT_UE_PRACH_LUT, ue->Mod_id, (int64_t)frame * 1000 + slot, cached, sample_count, dftlen, tx_amp);
   }
+  return power;
+}
+
+int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData)
+{
+  const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  const fapi_nr_ul_config_prach_pdu *pdu = &ue->prach_vars[gNB_id]->prach_pdu;
+  if (ue->fd_ifdevice)
+    return nr_ue_prepare_prach_waveform(ue, gNB_id, frame, slot, tx_amp);
+  /* The TX slots of a PRACH are not OFDM modulated: clear them, or the samples written in this buffer the last time,
+   * often the previous PRACH of this UE in another occasion of the slot, would be transmitted again */
+  const int prach_slots = pdu->prach_format < 4 ? get_long_prach_dur(pdu->prach_format, fp->numerology_index) : 1;
+  int slots_len = 0;
+  for (int s = 0; s < prach_slots; s++)
+    slots_len += get_samples_per_slot((slot + s) % fp->slots_per_frame, fp);
+  for (int aa = 0; aa < fp->nb_antennas_tx; aa++)
+    memset(txData[aa], 0, slots_len * sizeof(*txData[aa]));
+
+  const int32_t power = nr_ue_prepare_prach_waveform(ue, gNB_id, frame, slot, tx_amp);
+  const NR_UE_PRACH *prach = ue->prach_vars[gNB_id];
+  if (power >= 0)
+    memcpy(txData[0] + prach->waveform_start, prach->tx_waveform, prach->tx_waveform_length * sizeof(c16_t));
   return power;
 }

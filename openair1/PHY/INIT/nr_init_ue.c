@@ -168,7 +168,7 @@ int init_nr_ue_signal(PHY_VARS_NR_UE *ue, int nb_connected_gNB)
   phy_init_nr_top(ue);
   if (!ue->sl_mode) {
     /* NSA configuration can arrive before frame parameters. Build before starting the sample loop. */
-    ue->prach_lut_config = nr_ue_prach_lut_config(ue);
+    ue->prach_lut_config = nr_ue_prach_lut_config(ue, get_nrUE_params()->use_ue_fd);
     if (ue->prach_lut_config.num_keys) {
       ue->prach_lut = nr_prach_lut_build(&ue->prach_lut_config);
       AssertFatal(ue->prach_lut, "Could not prepare PRACH lookup tables\n");

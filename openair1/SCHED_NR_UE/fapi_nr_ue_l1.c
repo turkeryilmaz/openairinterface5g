@@ -17,6 +17,7 @@
 #include "PHY/impl_defs_nr.h"
 #include "utils.h"
 #include "intertask_interface.h"
+#include "executables/nr-uesoftmodem.h"
 
 const char *const dl_pdu_type[] = {"DCI", "DLSCH", "RA_DLSCH", "SI_DLSCH", "P_DLSCH", "CSI_RS", "CSI_IM", "TA"};
 const char *const ul_pdu_type[] = {"PRACH", "PUCCH", "PUSCH", "SRS"};
@@ -317,7 +318,7 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
         AssertFatal(nr_ue_select_prach_waveform(phy, 0, ul_config->slot, AMP),
                     "Scheduled PRACH does not match its prepared lookup table\n");
         phy->prach_vars[0]->active = true;
-        phy->timing_advance = 0;
+        phy->prach_vars[0]->tx_request_pending = true;
         pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // not handle it any more
       } break;
 
@@ -373,7 +374,7 @@ void nr_ue_phy_config_request(nr_phy_config_t *phy_config)
     memcpy(nrUE_config, &phy_config->config_req, sizeof(fapi_nr_config_request_t));
     phy->prach_preparation = phy_config->prach_preparation;
     if (phy->prach_lut_initialized) {
-      const nr_prach_lut_config_t config = nr_ue_prach_lut_config(phy);
+      const nr_prach_lut_config_t config = nr_ue_prach_lut_config(phy, get_nrUE_params()->use_ue_fd);
       if (!nr_prach_lut_config_equal(&config, &phy->prach_lut_config)) {
         phy->prach_lut_config = config;
         get_mac_inst(phy_config->Mod_id)->prach_lut_pending = true;
