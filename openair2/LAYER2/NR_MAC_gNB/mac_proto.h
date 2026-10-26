@@ -207,7 +207,8 @@ void nr_csi_meas_reporting(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t fra
 uint16_t get_fapi_csi_index(nfapi_nr_dl_tti_request_body_t *dl_req, nfapi_nr_dl_tti_pdsch_pdu_rel15_t *pdsch_pdu);
 void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, const nr_cell_sched_t *cell, frame_t frame, sub_frame_t slot);
 
-int nr_acknack_scheduling(nr_cell_sched_t *cell,
+int nr_acknack_scheduling(gNB_MAC_INST *nrmac,
+                          nr_cell_sched_t *cell,
                           NR_UE_info_t *UE,
                           frame_t frameP,
                           slot_t slotP,

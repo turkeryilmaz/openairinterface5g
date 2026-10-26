@@ -3,7 +3,9 @@
  */
 
 #include "nr_mac_fapi.h"
+#include <softmodem-common.h>
 #include "mac_proto.h"
+#include "nfapi/oai_integration/vendor_ext.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
 
 int nr_mac_handle_slot_indication(const nfapi_nr_slot_indication_scf_t *ind, NR_Sched_Rsp_t *rsp)
@@ -47,6 +49,28 @@ int nr_mac_handle_rach_indication(const nfapi_nr_rach_indication_t *rach_ind)
   return 0;
 }
 
+static uint32_t pucch_uci_handle(const nfapi_nr_uci_t *pdu)
+{
+  switch (pdu->pdu_type) {
+    case NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE:
+      return pdu->pucch_pdu_format_0_1.handle;
+    case NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE:
+      return pdu->pucch_pdu_format_2_3_4.handle;
+    default:
+      return 0;
+  }
+}
+
+static bool valid_msg4_pucch_member(const nfapi_nr_uci_t *pdu, const NR_UE_info_t *UE, bool sr)
+{
+  if (pdu->pdu_type != NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE)
+    return false;
+  const nfapi_nr_uci_pucch_pdu_format_0_1_t *uci = &pdu->pucch_pdu_format_0_1;
+  return uci->rnti == UE->rnti && uci->pucch_format == 0 && uci->pduBitmap == (2 | sr) && uci->harq.num_harq == 1
+         && uci->harq.harq_confidence_level <= 1 && uci->harq.harq_list[0].harq_value <= 1
+         && (!sr || (uci->sr.sr_indication <= 1 && uci->sr.sr_confidence_level <= 1));
+}
+
 int nr_mac_handle_uci_indication(const nfapi_nr_uci_indication_t *uci_ind)
 {
   if (uci_ind->num_ucis == 0)
@@ -55,20 +79,83 @@ int nr_mac_handle_uci_indication(const nfapi_nr_uci_indication_t *uci_ind)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, uci_ind->header.phy_id);
-  for (const nfapi_nr_uci_t *uci = uci_ind->uci_list; uci < uci_ind->uci_list + uci_ind->num_ucis; ++uci) {
-    switch (uci->pdu_type) {
+  const frame_t frame = uci_ind->sfn;
+  const slot_t slot = uci_ind->slot;
+  const int count = uci_ind->uci_list ? min(uci_ind->num_ucis, NFAPI_NR_UCI_IND_MAX_PDU) : 0;
+  uint16_t paired_rnti[NR_NB_RA_PROC_MAX];
+  int paired_count = 0;
+  if (NFAPI_MODE == NFAPI_MONOLITHIC) {
+    // A result can remove its current UE and compact the list; higher indices have already been handled.
+    for (size_t n = seq_arr_size(&nrmac->UE_info.access_ue_list); n-- > 0;) {
+      NR_UE_info_t *UE = *(NR_UE_info_t **)seq_arr_at(&nrmac->UE_info.access_ue_list, n);
+      if (!UE || UE->pcell != cell || !UE->ra)
+        continue;
+      NR_RA_t *ra = UE->ra;
+      const NR_msg4_feedback_t expected = ra->msg4_feedback;
+      if (!expected.cookie || expected.frame != frame || expected.slot != slot)
+        continue;
+      DevAssert(paired_count < sizeofArray(paired_rnti));
+      paired_rnti[paired_count++] = UE->rnti;
+      // Clear before a successful ACK can move the UE and free its RA context.
+      memset(&ra->msg4_feedback, 0, sizeof(ra->msg4_feedback));
+      NR_UE_sched_ctrl_t *sc = &UE->UE_sched_ctrl;
+      if (ra->ra_state != nrRA_WAIT_Msg4_MsgB_ACK || ra->ra_type != RA_4_STEP || ra->harq_pid != expected.harq_pid
+          || expected.harq_pid >= NR_MAX_HARQ_PROCESSES || sc->feedback_dl_harq.head != expected.harq_pid)
+        continue;
+      const NR_UE_harq_t *harq = &sc->harq_processes[expected.harq_pid];
+      if (!harq->is_waiting || harq->feedback_frame != frame || harq->feedback_slot != slot || harq->round != expected.round)
+        continue;
+      const nfapi_nr_uci_pucch_pdu_format_0_1_t *members[2] = {NULL, NULL};
+      int seen[2] = {0, 0};
+      for (int i = 0; i < count; i++) {
+        const nfapi_nr_uci_t *pdu = &uci_ind->uci_list[i];
+        const uint32_t handle = pucch_uci_handle(pdu);
+        if ((handle & ~1u) != expected.cookie)
+          continue;
+        const int role = handle & 1;
+        seen[role]++;
+        if (valid_msg4_pucch_member(pdu, UE, expected.sr[role]))
+          members[role] = &pdu->pucch_pdu_format_0_1;
+      }
+      nfapi_nr_uci_pucch_pdu_format_0_1_t result = {
+          .rnti = UE->rnti,
+          .pduBitmap = 2,
+          .pucch_format = 0,
+          .ul_cqi = 0xff,
+          .timing_advance = 0xffff,
+          .harq = {.num_harq = 1, .harq_confidence_level = 1, .harq_list = {{.harq_value = 1}}}};
+      if (seen[0] == 1 && seen[1] == 1 && members[0] && members[1]) {
+        const bool good0 = members[0]->harq.harq_confidence_level == 0;
+        const bool good1 = members[1]->harq.harq_confidence_level == 0;
+        if (good0 != good1)
+          result = *members[good1];
+      }
+      handle_nr_uci_pucch_0_1(nrmac, cell, frame, slot, &result);
+    }
+  }
+  for (int i = 0; i < count; i++) {
+    const nfapi_nr_uci_t *pdu = &uci_ind->uci_list[i];
+    const uint16_t rnti = pdu->pdu_type == NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE     ? pdu->pucch_pdu_format_0_1.rnti
+                          : pdu->pdu_type == NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE ? pdu->pucch_pdu_format_2_3_4.rnti
+                                                                                : 0;
+    bool paired = false;
+    for (int n = 0; n < paired_count; n++)
+      paired |= paired_rnti[n] == rnti;
+    if (NFAPI_MODE == NFAPI_MONOLITHIC && (pucch_uci_handle(pdu) || paired))
+      continue; // An invalid or stale pair must not acknowledge a different HARQ process.
+    switch (pdu->pdu_type) {
       case NFAPI_NR_UCI_PUSCH_PDU_TYPE:
         LOG_E(MAC, "%s(): unhandled NFAPI_NR_UCI_PUSCH_PDU_TYPE\n", __func__);
         break;
 
       case NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE: {
-        const nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_pdu = &uci->pucch_pdu_format_0_1;
+        const nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_pdu = &pdu->pucch_pdu_format_0_1;
         handle_nr_uci_pucch_0_1(nrmac, cell, uci_ind->sfn, uci_ind->slot, uci_pdu);
         break;
       }
 
       case NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE: {
-        const nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_pdu = &uci->pucch_pdu_format_2_3_4;
+        const nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_pdu = &pdu->pucch_pdu_format_2_3_4;
         handle_nr_uci_pucch_2_3_4(nrmac, cell, uci_ind->sfn, uci_ind->slot, uci_pdu);
         break;
       }
