@@ -144,7 +144,7 @@ static void oran_cp(split7_config_t *s7cfg, uint16_t **beam_id, int frame, int s
 
   // UL slot
   if (s7cfg->slot_dir[slot] & NR_UPLINK_SLOT) { // also covers NR_MIXED_SLOT (and FDD)
-    START_MEAS_FULL_SLOT(&s7cfg->ul_cp, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
+    START_MEAS_FULL_SLOT(&s7cfg->ul_cp, s7cfg->slot_dir[slot], NR_UPLINK_SLOT, s7cfg->duplex_mode);
     for (uint16_t cc_id = 0; cc_id < 1 /*nSectorNum*/; cc_id++) { // OAI does not support multiple CC yet.
       for (int xran_port = 0; xran_port < fh_init->xran_ports; xran_port++) {
         oran_buf_list_t *bufs = get_xran_buffers(xran_port);
@@ -158,12 +158,12 @@ static void oran_cp(split7_config_t *s7cfg, uint16_t **beam_id, int frame, int s
         }
       }
     }
-    STOP_MEAS_FULL_SLOT(&s7cfg->ul_cp, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
+    STOP_MEAS_FULL_SLOT(&s7cfg->ul_cp, s7cfg->slot_dir[slot], NR_UPLINK_SLOT, s7cfg->duplex_mode);
   }
 
   // DL slot
   if (s7cfg->slot_dir[slot] & NR_DOWNLINK_SLOT) { // also covers NR_MIXED_SLOT (and FDD)
-    START_MEAS_FULL_SLOT(&s7cfg->dl_cp, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+    START_MEAS_FULL_SLOT(&s7cfg->dl_cp, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT, s7cfg->duplex_mode);
     for (uint16_t cc_id = 0; cc_id < 1 /*nSectorNum*/; cc_id++) { // OAI does not support multiple CC yet.
       for (int xran_port = 0; xran_port < fh_init->xran_ports; xran_port++) {
         oran_buf_list_t *bufs = get_xran_buffers(xran_port);
@@ -177,7 +177,7 @@ static void oran_cp(split7_config_t *s7cfg, uint16_t **beam_id, int frame, int s
         }
       }
     }
-    STOP_MEAS_FULL_SLOT(&s7cfg->dl_cp, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+    STOP_MEAS_FULL_SLOT(&s7cfg->dl_cp, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT, s7cfg->duplex_mode);
   }
 }
 
@@ -201,7 +201,7 @@ static void oran_dl_up(split7_config_t *s7cfg, c16_t **txdataF, int frame, int s
   const struct xran_fh_init *fh_init = get_xran_fh_init();
   const int buf_id = (s7cfg->slots_per_frame * frame + slot) % XRAN_N_FE_BUF_LEN;
 
-  START_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+  START_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT, s7cfg->duplex_mode);
   // OAI does not support multiple CC yet
   dl_up_job_t jobs[XRAN_PORTS_NUM * XRAN_MAX_ANTENNA_NR];
   int num_jobs = 0;
@@ -223,7 +223,7 @@ static void oran_dl_up(split7_config_t *s7cfg, c16_t **txdataF, int frame, int s
     pushTpool_batch(s7cfg->tpool, (task_t){.func = dl_up_task, .args = &jobs[i]}, i == num_jobs - 1);
   }
   join_task_ans(&ans);
-  STOP_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT, s7cfg->duplex_mode);
 }
 
 /* Gather xran (and M-plane) configuration; xran is initialized later by trx_oran_start() */
@@ -437,9 +437,9 @@ static void *split7_thread(void *param)
     if (s7cfg->slot_dir[slot] == NR_UPLINK_SLOT || s7cfg->slot_dir[slot] == NR_MIXED_SLOT) { // FDD falls under NR_MIXED_SLOT
       if (!wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, frame, slot))
         break; // L1_rx_out aborted: stopping
-      START_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
+      START_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT, s7cfg->duplex_mode);
       process_ul_data(s.tti, frame, slot, gNB, eth->fh_init, eth->fh_config, s7cfg);
-      STOP_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
+      STOP_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT, s7cfg->duplex_mode);
     }
 
     if ((frame & 0x7f) == 0 && slot == 0) {

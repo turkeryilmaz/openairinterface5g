@@ -1529,7 +1529,7 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
 
   LOG_D(PHY,"phy_procedures_gNB_uespec_RX frame %d, slot %d\n",frame_rx,slot_rx);
   int slot_type = nr_slot_select(&gNB->gNB_config, frame_rx, slot_rx);
-  START_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
+  START_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   {
     // Mask of occupied RBs, per symbol and PRB
     uint32_t rb_mask_ul[14][MAX_BWP_SIZE] = {0};
@@ -1550,9 +1550,9 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
     }
     gNB_I0_measurements(gNB, slot_rx, first_symb, num_symb, rb_mask_ul);
   }
-  STOP_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
-  START_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
+  START_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   uci_ind->header.transmit_timestamp = 0;
   uci_ind->sfn = frame_rx;
   uci_ind->slot = slot_rx;
@@ -1657,12 +1657,12 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
   }
 
   if (num_pusch > 0) {
-    START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
+    START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
     nr_uci_decoding(gNB, uci_ind, num_pusch, ulsch_idx_to_decode, frame_rx, slot_rx);
     int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, rx_ind, crc_ind);
     if (ret_nr_ulsch_procedures != 0)
       LOG_E(NR_PHY, "Error in nr_ulsch_procedures, returned %d\n", ret_nr_ulsch_procedures);
-    STOP_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
+    STOP_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   }
 
   if (gNB->if_inst && crc_ind->number_crcs > 0)
@@ -1670,7 +1670,7 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
   if (gNB->if_inst && rx_ind->number_of_pdus > 0)
     gNB->if_inst->nr_rx_data_indication(rx_ind);
 
-  STOP_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
   if (n_pucch > 0 || num_pusch > 0) {
     UNUSED(ofdm_symbol_size); // only used if T activated

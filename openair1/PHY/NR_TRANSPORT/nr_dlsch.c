@@ -1216,18 +1216,18 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
     memcpy(dlsch->f, input_ptr, (encoded_length + 7) >> 3);
 
   int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
-  START_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT);
+  START_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
   int layerSz2 = (layerSz + 63) & ~63;
   c16_t tx_layers[rel15->nrOfLayers][layerSz2] __attribute__((aligned(64)));
   /* Clear only the tail of each layer: the layer mapping writes [0, layer_used) of every
      layer, which is all the symbol tasks read. */
   const uint32_t layer_used = (encoded_length / Qm) / rel15->nrOfLayers;
-  START_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
+  START_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   if (layer_used < (uint32_t)layerSz2)
     for (int l = 0; l < rel15->nrOfLayers; l++)
       memset(&tx_layers[l][layer_used], 0, ((uint32_t)layerSz2 - layer_used) * sizeof(c16_t));
-  STOP_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
   /* A single codeword. TS 38.211 only uses a second one above 4 layers, this PHY is capped
      at NR_MAX_NB_LAYERS == 4, and the scheduler sets NrOfCodewords = 1 unconditionally --
@@ -1264,7 +1264,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
       nb_chunks = 1;
   }
 
-  START_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
+  START_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   if (nb_chunks > 1) {
     /* only the trailing slack the modulator may over-read: the chunks tile [0, roundedSz) */
     memset(scrambled_output + roundedSz, 0, (sizeof(scrambled_output) / 4 - roundedSz) * 4);
@@ -1307,7 +1307,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
         nr_modulation_layer_mapping(scrambled_output, encoded_length, Qm, rel15->nrOfLayers, layerSz2, tx_layers);
     AssertFatal(mapped_ok, "Unsupported modulation/layer mapping for Qm %d, %d layers\n", Qm, rel15->nrOfLayers);
   }
-  STOP_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
   /// Layer Precoding and Antenna port mapping
   // tx_layers 1-8 are mapped on antenna ports 1000-1007
@@ -1407,10 +1407,10 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   }
   join_task_ans(&ans);
   for (int i = 0; i < nb_tasks; i++) {
-    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_resource_mapping_stats, &arr[i].dlsch_resource_mapping_stats, slot_type, NR_DOWNLINK_SLOT);
-    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_precoding_stats, &arr[i].dlsch_precoding_stats, slot_type, NR_DOWNLINK_SLOT);
+    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_resource_mapping_stats, &arr[i].dlsch_resource_mapping_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
+    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_precoding_stats, &arr[i].dlsch_precoding_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   }
-  STOP_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   /* output and its parts for each dlsch should be aligned on 64 bytes (or 8 * 64 bits)
    * should remain a multiple of 8 * 64 with enough offset to fit each dlsch
    */
@@ -1509,7 +1509,7 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
   bzero(output, sizeof(output));
 
   int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
-  START_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
+  START_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   if (nr_dlsch_encoding(gNB,
                         n_dlsch,
                         dlsch_array,
@@ -1519,7 +1519,7 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
       == -1) {
     return;
   }
-  STOP_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
+  STOP_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
 
   unsigned char *output_ptr = output;
   for (int i = 0; i < n_dlsch; i++) {

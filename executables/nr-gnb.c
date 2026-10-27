@@ -125,9 +125,9 @@ static void tx_func(processingData_L1tx_t *info)
 
   int tx_slot_type = nr_slot_select(cfg, frame_tx, slot_tx);
   if (tx_slot_type & NR_DOWNLINK_SLOT) { // also covers NR_MIXED_SLOT
-    START_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT);
+    START_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
     phy_procedures_gNB_TX(gNB, &sched_response.DL_req, &sched_response.TX_req, &sched_response.UL_dci_req, frame_tx, slot_tx);
-    STOP_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT);
+    STOP_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
   }
 
   if (gNB->fhi72_transport)
@@ -146,9 +146,9 @@ void *L1_rx_thread(void *arg)
        break;
      processingData_L1_t *info = (processingData_L1_t *)NotifiedFifoData(res);
      int slot_type = nr_slot_select(&gNB->gNB_config, info->frame_rx, info->slot_rx);
-     START_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
+     START_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
      rx_func(info);
-     STOP_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
+     STOP_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
      delNotifiedFIFO_elt(res);
   }
   return NULL;
@@ -163,9 +163,9 @@ void *L1_tx_thread(void *arg) {
        break;
      processingData_L1tx_t *info = (processingData_L1tx_t *)NotifiedFifoData(res);
      int slot_type = nr_slot_select(&gNB->gNB_config, info->frame, info->slot);
-     START_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
+     START_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
      tx_func(info);
-     STOP_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
+     STOP_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT, gNB->gNB_config.cell_config.frame_duplex_type.value);
      delNotifiedFIFO_elt(res);
   }
   return NULL;
