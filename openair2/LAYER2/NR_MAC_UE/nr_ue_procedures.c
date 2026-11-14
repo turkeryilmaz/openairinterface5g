@@ -3327,13 +3327,14 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
 
 static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, int frame, int slot)
 {
+  flight_recorder_emit(FLIGHT_EVENT_UE_TA, mac->ue_id, frame * 1000 + slot, mac->crnti, ta, type, 0);
   const int slots_per_frame = mac->frame_structure.numb_slots_frame;
   int application_delay = 1 + GET_DURATION_RX_TO_TX(mac, mac->numerology);
   if (type == adjustment_ta) {
     // TS 38.213 clause 4.2: capability-1 processing and maximum TA durations, in milliseconds.
     const int numerology = mac->numerology;
     const double ms_per_symbol = 10.0 / (NR_SYMBOLS_PER_SLOT * slots_per_frame);
-    const int N_1 = pdsch_N_1_capability_1[numerology][3];
+    const int N_1 = numerology == 0 ? 14 : pdsch_N_1_capability_1[numerology][3];
     const int N_2 = pusch_N_2_timing_capability_1[numerology][1];
     const double N_TA_max = 3846 * 16.0 / (15 * 2048 * (1 << numerology));
     const int slots_per_ms = slots_per_frame / 10;
@@ -3342,7 +3343,6 @@ static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, in
   }
 
   NR_UL_TIME_ALIGNMENT_t *ul_time_alignment = &mac->ul_time_alignment;
-  flight_recorder_emit(FLIGHT_EVENT_UE_TA, mac->ue_id, frame * 1000 + slot, mac->crnti, ta, type, 0);
   ul_time_alignment->ta_command = ta;
   ul_time_alignment->ta_apply = type;
   // Both commands use the receive slot; the RAR delay already includes the NTN K-offset.
