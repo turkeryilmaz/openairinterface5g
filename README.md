@@ -152,3 +152,10 @@ To get a quick answer, include:
 - Whether you used an AI tool to write the request or analyze the problem,
   as `TOOL-NAME: LLM-MODEL-VERSION`. Keep AI-generated text short and to the
   point; do not submit long AI-written descriptions.
+
+## Flight Test Branch
+
+For flight logging, core collection, packet capture, recovery, traffic and
+standalone HTML reports, start with the [flight quick guide](tools/flight_test/READMEsummary.md)
+or the [full guide](tools/flight_test/README.md). The n28 X310 flight configs and
+UE capability XML are under [targets/PROJECTS/GENERIC-NR-5GC/CONF](targets/PROJECTS/GENERIC-NR-5GC/CONF).
