@@ -11,6 +11,7 @@
 #include "mac_proto.h"
 #include "common/utils/LOG/log.h"
 #include "UTIL/OPT/opt.h"
+#include "common/utils/bits.h"
 #include "common/utils/nr/nr_common.h"
 
 #define ENABLE_MAC_PAYLOAD_DEBUG
@@ -509,157 +510,178 @@ void schedule_nr_sib1(nr_cell_sched_t *cell,
   }
 }
 
-struct NR_SchedulingInfo2_r17 *find_sib19_sched_info(const struct NR_SI_SchedulingInfo_v1700 *si_schedulinginfo2_r17)
+static int other_si_dl_symbols(const frame_structure_t *fs, int slot)
 {
-  for (int i = 0; i < si_schedulinginfo2_r17->schedulingInfoList2_r17.list.count; i++) {
-    const struct NR_SIB_Mapping_v1700 *sib_MappingInfo_r17 =
-        &si_schedulinginfo2_r17->schedulingInfoList2_r17.list.array[i]->sib_MappingInfo_r17;
-    for (int j = 0; j < sib_MappingInfo_r17->list.count; j++) {
-      if (sib_MappingInfo_r17->list.array[j]->sibType_r17.choice.type1_r17
-          == NR_SIB_TypeInfo_v1700__sibType_r17__type1_r17_sibType19) {
-        return si_schedulinginfo2_r17->schedulingInfoList2_r17.list.array[i];
+  if (fs->frame_type == FDD)
+    return NR_SYMBOLS_PER_SLOT;
+  const tdd_bitmap_t *bm = &fs->period_cfg.tdd_slot_bitmap[get_slot_idx_in_period(slot, fs)];
+  if (bm->slot_type == TDD_NR_DOWNLINK_SLOT)
+    return NR_SYMBOLS_PER_SLOT;
+  // The RU limits a mixed-slot burst to the symbols configured as DL.
+  return bm->slot_type == TDD_NR_MIXED_SLOT ? bm->num_dl_symbols : 0;
+}
+
+static bool configure_other_si_tda(const NR_ServingCellConfigCommon_t *scc,
+                                   NR_PDSCH_TimeDomainResourceAllocationList_t *list,
+                                   int index,
+                                   NR_sched_other_si_t *si)
+{
+  const int row = NR_OTHER_SI_TDA_FIRST + index;
+  if (row >= list->list.count)
+    return false;
+
+  const NR_tda_info_t tda = set_tda_info_from_list(list, row);
+  DevAssert(tda.mapping_type == typeA);
+  const int start = tda.startSymbolIndex;
+  const int length = tda.nrOfSymbols;
+  const int end = start + length;
+  const int pdcch_end = si->pdcch.StartSymbolIndex + si->pdcch.DurationSymbols;
+  // TS 38.214 table 5.1.2.1-1 and TS 38.211 clause 7.4.1.1.2 constrain the DMRS time allocation.
+  const int l0 = scc->dmrs_TypeA_Position == NR_ServingCellConfigCommon__dmrs_TypeA_Position_pos2 ? 2 : 3;
+  if (start < pdcch_end || length < 3 || start > l0 || end <= l0 || end > NR_SYMBOLS_PER_SLOT || (l0 == 3 && end == 4))
+    return false;
+
+  const NR_pdsch_dmrs_t dmrs = get_dl_dmrs_params(scc, NULL, &tda, 1);
+  if (!dmrs.dl_dmrs_symb_pos || (dmrs.dl_dmrs_symb_pos & ~SL_to_bitmap(start, length))
+      || dmrs.N_PRB_DMRS * dmrs.N_DMRS_SLOT >= 12 * length)
+    return false;
+
+  si->tda[index] = tda;
+  si->dmrs[index] = dmrs;
+  return true;
+}
+
+static bool allocate_other_si_pdsch(const NR_sched_other_si_t *si,
+                                    uint8_t tda_mask,
+                                    uint32_t length,
+                                    uint16_t *vrb_map,
+                                    NR_sched_pdsch_t *pdsch)
+{
+  for (int i = 0; i < NR_OTHER_SI_NUM_TDAS; ++i) {
+    if (!(tda_mask & (1u << i)))
+      continue;
+    *pdsch = (NR_sched_pdsch_t){
+        .bwp_info = si->bwp,
+        .time_domain_allocation = NR_OTHER_SI_TDA_FIRST + i,
+        .tda_info = si->tda[i],
+        .dmrs_parms = si->dmrs[i],
+        .nrOfLayers = 1,
+    };
+    if (update_rb_mcs_tbs(pdsch, length, vrb_map))
+      return true;
+  }
+  return false;
+}
+
+bool nr_mac_configure_other_si_scheduling(nr_cell_sched_t *cell)
+{
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  NR_sched_other_si_t *si = &cell->other_si;
+  *si = (NR_sched_other_si_t){.window_start = -1};
+  NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
+  NR_BWP_DownlinkCommon_t *bwp = scc->downlinkConfigCommon->initialDownlinkBWP;
+  const NR_PDCCH_ConfigCommon_t *pdcch = bwp->pdcch_ConfigCommon->choice.setup;
+  DevAssert(pdcch->searchSpaceOtherSystemInformation);
+  for (int i = 0; i < pdcch->commonSearchSpaceList->list.count; ++i) {
+    NR_SearchSpace_t *ss = pdcch->commonSearchSpaceList->list.array[i];
+    if (ss->searchSpaceId == *pdcch->searchSpaceOtherSystemInformation)
+      si->ss = ss;
+  }
+  DevAssert(si->ss && si->ss->controlResourceSetId);
+  si->coreset = get_coreset(cell, scc, NULL, *si->ss->controlResourceSetId);
+  si->bwp = get_pdsch_bwp_start_size(cell, NULL);
+  si->pdcch = set_pdcch_structure(cell, si->ss, si->coreset, scc, &bwp->genericParameters, NULL);
+  si->pdcch_vrb_start = si->pdcch.BWPStart;
+  if (si->coreset->controlResourceSetId != 0) {
+    si->pdcch_vrb_start = (si->pdcch.BWPStart + 5) / 6 * 6 + si->pdcch.rb_start;
+    // DCI 1_0 in a common search space places PDSCH VRB 0 at the first RB of this CORESET.
+    si->bwp.bwpStart = si->pdcch_vrb_start;
+  }
+  const NR_SCS_SpecificCarrier_t *carrier = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0];
+  const int carrier_end = min(MAX_BWP_SIZE, carrier->offsetToCarrier + carrier->carrierBandwidth);
+  const int n_cce = si->pdcch.n_rb * si->pdcch.DurationSymbols / NR_NB_REG_PER_CCE;
+  for (int aggregation = 16; aggregation > 0 && !si->num_candidates; aggregation >>= 1) {
+    if (aggregation <= n_cce)
+      find_aggregation_candidates(&si->aggregation, &si->num_candidates, si->ss, aggregation);
+  }
+  const int pdsch_rbs = min(si->bwp.bwpSize, carrier_end - si->bwp.bwpStart);
+  if (!si->num_candidates || si->pdcch_vrb_start < carrier->offsetToCarrier || si->pdcch_vrb_start + si->pdcch.n_rb > carrier_end
+      || pdsch_rbs <= 0) {
+    LOG_E(NR_MAC, "Other SI requires a usable CORESET and downlink BWP\n");
+    return false;
+  }
+  si->bwp.bwpSize = pdsch_rbs;
+
+  NR_PDSCH_TimeDomainResourceAllocationList_t *list = bwp->pdsch_ConfigCommon->choice.setup->pdsch_TimeDomainAllocationList;
+  uint8_t valid_tdas = 0;
+  for (int i = 0; i < NR_OTHER_SI_NUM_TDAS; ++i) {
+    if (configure_other_si_tda(scc, list, i, si))
+      valid_tdas |= 1u << i;
+  }
+
+  const frame_structure_t *fs = &cell->frame_structure;
+  int period, offset;
+  get_monitoring_period_offset(si->ss, &period, &offset);
+  const int si_period = NR_OTHER_SI_PERIOD_FRAMES * fs->numb_slots_frame;
+  if (si_period % period != 0) {
+    LOG_E(NR_MAC,
+          "Other SI search space period %d and offset %d cannot provide coverage in every %d-slot SI period\n",
+          period,
+          offset,
+          si_period);
+    return false;
+  }
+  const int duration = si->ss->duration ? *si->ss->duration : 1;
+  const uint16_t symbols = nr_pdcch_monitoring_symbols_mask(si->ss->monitoringSymbolsWithinSlot, NR_SYMBOLS_PER_SLOT);
+  DevAssert(count_bits64(symbols) == 1);
+  const int num_ssb = cc->num_active_ssb;
+  DevAssert(num_ssb > 0 && num_ssb <= MAX_NUM_OF_SSB);
+  uint16_t empty_vrb_map[MAX_BWP_SIZE] = {0};
+  const int num_payloads = 1 + (cc->other_sib_bcch_length[1] > 0);
+  for (int payload = 0; payload < num_payloads; ++payload) {
+    const int length = cc->other_sib_bcch_length[payload];
+    if (length <= 0 || (size_t)length > sizeof(cc->other_sib_bcch_pdu[payload])) {
+      LOG_E(NR_MAC, "Invalid Other SI payload %d length %d\n", payload, length);
+      return false;
+    }
+    uint8_t fits_payload = 0;
+    for (int i = 0; i < NR_OTHER_SI_NUM_TDAS; ++i) {
+      NR_sched_pdsch_t pdsch;
+      if (allocate_other_si_pdsch(si, valid_tdas & (1u << i), length, empty_vrb_map, &pdsch))
+        fits_payload |= 1u << i;
+    }
+
+    uint64_t covered_ssbs = 0;
+    int occasion = 0;
+    for (int slot = 0; slot < NR_OTHER_SI_WINDOW_SLOTS; ++slot) {
+      const int abs_slot = payload * NR_OTHER_SI_WINDOW_SLOTS + slot;
+      if (!nr_si_pdcch_monitoring_occasions(fs, abs_slot, period, offset, duration, symbols, si->coreset->duration))
+        continue;
+      // TS 38.331 clause 5.2.2.3.2 maps PDCCH occasions to SSBs even when PDSCH cannot be sent.
+      const int ssb_index = cc->ssb_index[occasion++ % num_ssb];
+      const int dl_symbols = other_si_dl_symbols(fs, abs_slot);
+      NR_other_si_occasion_t *entry = &si->occasions[payload][slot];
+      entry->ssb_index = ssb_index;
+      for (int i = 0; i < NR_OTHER_SI_NUM_TDAS; ++i) {
+        if ((valid_tdas & (1u << i)) && si->tda[i].startSymbolIndex + si->tda[i].nrOfSymbols <= dl_symbols)
+          entry->tda_mask |= 1u << i;
       }
+      if (entry->tda_mask & fits_payload)
+        covered_ssbs |= UINT64_C(1) << ssb_index;
+    }
+    if (count_bits64(covered_ssbs) != num_ssb) {
+      LOG_E(NR_MAC,
+            "Other SI search space period %d and offset %d fit %d of %d SSBs in SI window %d (%d bytes)\n",
+            period,
+            offset,
+            count_bits64(covered_ssbs),
+            num_ssb,
+            payload + 1,
+            length);
+      return false;
     }
   }
-  return NULL;
-}
-
-static void other_sib_sched_control(nr_cell_sched_t *cell,
-                                    frame_t frame,
-                                    slot_t slot,
-                                    int ssb_index,
-                                    NR_SearchSpace_t *ss,
-                                    nfapi_nr_dl_tti_request_t *DL_req,
-                                    nfapi_nr_tx_data_request_t *TX_req,
-                                    int payload_idx)
-{
-  AssertFatal(is_dl_slot(slot, &cell->frame_structure),
-              "Trying to schedule otherSIB in slot %d which is not DL. Wrong Configuration\n",
-              slot);
-  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
-  int n_slots_frame = cell->frame_structure.numb_slots_frame;
-  int beam_index = get_beam_from_ssbidx(cell, ssb_index);
-  NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config = &cell->type0_PDCCH_CSS_config[ssb_index];
-  if (type0_PDCCH_CSS_config->num_rbs == 0) {
-    return;
-  }
-  NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frame, slot, beam_index, n_slots_frame);
-  AssertFatal(beam.idx >= 0, "Cannot allocate otherSIB corresponding for SSB index %d in any available beam\n", ssb_index);
-  LOG_D(NR_MAC, "(%d.%d) otherSIB payload %d transmission for SSB index %d\n", frame, slot, payload_idx, ssb_index);
-
-  NR_COMMON_channels_t *cc = &cell->common_channels;
-  NR_PDSCH_ConfigCommon_t *pdsch_ConfigCommon = scc->downlinkConfigCommon->initialDownlinkBWP->pdsch_ConfigCommon->choice.setup;
-  int time_domain_allocation = 1;
-  NR_tda_info_t tda_info = set_tda_info_from_list(pdsch_ConfigCommon->pdsch_TimeDomainAllocationList, time_domain_allocation);
-  LOG_D(NR_MAC,"tda_info.startSymbolIndex: %d, tda_info.nrOfSymbols: %d\n", tda_info.startSymbolIndex, tda_info.nrOfSymbols);
-
-  NR_pdsch_dmrs_t dmrs_parms = get_dl_dmrs_params(scc, NULL, &tda_info, 1);
-
-  int aggregation_level = 0;
-  int nr_of_candidates = 0;
-  for (int i = 0; i < 5; i++) {
-    find_aggregation_candidates(&aggregation_level, &nr_of_candidates, ss, 16 >> i);
-    if (nr_of_candidates > 0)
-      break; // choosing the higher value of aggregation level available
-  }
-
-  AssertFatal(nr_of_candidates > 0, "nr_of_candidates is 0\n");
-  AssertFatal(ss->controlResourceSetId, "ss->controlResourceSetId is NULL\n");
-  NR_ControlResourceSet_t *coreset = get_coreset(cell, scc, NULL, *ss->controlResourceSetId);
-  if (!cell->sched_pdcch_otherSI) {
-    cell->sched_pdcch_otherSI = calloc(1, sizeof(*cell->sched_pdcch_otherSI));
-    *cell->sched_pdcch_otherSI = set_pdcch_structure(cell, ss, coreset, scc, NULL, type0_PDCCH_CSS_config);
-  }
-  int cce_index = find_pdcch_candidate(cell,
-                                       aggregation_level,
-                                       nr_of_candidates,
-                                       beam.idx,
-                                       cell->sched_pdcch_otherSI,
-                                       coreset,
-                                       0);
-
-  AssertFatal(cce_index >= 0, "Could not find CCE for otherSIB DCI\n");
-
-  // Mark the corresponding RBs as used
-  fill_pdcch_vrb_map(cell, cell->sched_pdcch_otherSI, cce_index, aggregation_level, beam.idx);
-
-  const uint16_t *sidx = cell->radio_config.spatial_stream_index;
-  NR_sched_pdsch_t sched_pdsch_otherSI = {
-      .time_domain_allocation = time_domain_allocation,
-      .bwp_info = get_pdsch_bwp_start_size(cell, NULL),
-      .dmrs_parms = dmrs_parms,
-      .tda_info = tda_info,
-      .nrOfLayers = 1,
-      .pm_index = 0,
-      .mcs = 0, // starting from mcs 0
-      .ant_port_idx = {.numSpatialStreamIndices = 1, .spatialStreamIndices[0] = sidx[beam.idx]}};
-
-  uint16_t *vrb_map = cc->vrb_map[beam.idx];
-  uint8_t *sib_bcch_pdu = cc->other_sib_bcch_pdu[payload_idx];
-  int num_total_bytes = cc->other_sib_bcch_length[payload_idx];
-  bool success = update_rb_mcs_tbs(&sched_pdsch_otherSI, num_total_bytes, vrb_map);
-  AssertFatal(success, "Couldn't allocate TBS for other SIB\n");
-
-  for (int rb = 0; rb < sched_pdsch_otherSI.rbSize; rb++) {
-    vrb_map[sched_pdsch_otherSI.bwp_info.bwpStart + sched_pdsch_otherSI.rbStart + rb] |=
-        SL_to_bitmap(tda_info.startSymbolIndex, tda_info.nrOfSymbols);
-  }
-
-  int pdu_index = cell->pdu_index++;
-  nfapi_nr_dl_tti_request_body_t *dl_req = &DL_req->dl_tti_request_body;
-  nr_fill_nfapi_dl_SIB_pdu(cell,
-                           &sched_pdsch_otherSI,
-                           cell->sched_pdcch_otherSI,
-                           ss,
-                           coreset,
-                           aggregation_level,
-                           cce_index,
-                           dl_req,
-                           pdu_index,
-                           false,
-                           beam_index);
-
-  const int ntx_req = TX_req->Number_of_PDUs;
-  nfapi_nr_pdu_t *tx_req = &TX_req->pdu_list[ntx_req];
-
-  // Data to be transmitted
-  memcpy(tx_req->TLVs[0].value.direct, sib_bcch_pdu, sched_pdsch_otherSI.tb_size);
-
-  tx_req->PDU_index = pdu_index;
-  tx_req->num_TLV = 1;
-  tx_req->TLVs[0].tag = 0;
-  tx_req->TLVs[0].length = sched_pdsch_otherSI.tb_size;
-  tx_req->PDU_length = compute_PDU_length(tx_req->num_TLV, tx_req->TLVs[0].length);
-  TX_req->Number_of_PDUs++;
-  TX_req->SFN = frame;
-  TX_req->Slot = slot;
-
-  T(T_GNB_MAC_DL_PDU_WITH_DATA,
-    T_INT(0),
-    T_INT(0),
-    T_INT(SI_RNTI),
-    T_INT(frame),
-    T_INT(slot),
-    T_INT(0), // harq_pid
-    T_BUFFER(sib_bcch_pdu, num_total_bytes));
-}
-
-// This function verifies if we need to schedule otherSIB in frame and slot
-static bool test_other_sib_sched_occasion(int window_pos,
-                                          int window_len,
-                                          int period,
-                                          int n_slots_frame,
-                                          int frame,
-                                          int slot,
-                                          int rel_frame,
-                                          int rel_slot)
-{
-  int x = (window_pos - 1) * window_len;
-  int T = 8 << period;
-  int test_frame = (frame - rel_frame) % MAX_FRAME_NUMBER;
-  int si_slot = (x % n_slots_frame) + rel_slot;
-  bool res = ((test_frame % T) != (x / n_slots_frame)) || (si_slot != slot);
-  return res;
+  return true;
 }
 
 void schedule_nr_other_sib(nr_cell_sched_t *cell,
@@ -668,91 +690,101 @@ void schedule_nr_other_sib(nr_cell_sched_t *cell,
                            nfapi_nr_dl_tti_request_t *DL_req,
                            nfapi_nr_tx_data_request_t *TX_req)
 {
-  NR_COMMON_channels_t *cc = &cell->common_channels;
-  NR_SIB1_t *sib1 = cc->sib1->message.choice.c1->choice.systemInformationBlockType1;
-  NR_SI_SchedulingInfo_t *schedInfo = sib1->si_SchedulingInfo;
-  if (!schedInfo)
+  NR_sched_other_si_t *si = &cell->other_si;
+  if (!si->ss)
     return;
 
-  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
-  NR_PDCCH_ConfigCommon_t *pdcch_common = scc->downlinkConfigCommon->initialDownlinkBWP->pdcch_ConfigCommon->choice.setup;
-  NR_SearchSpaceId_t *ss_id = pdcch_common->searchSpaceOtherSystemInformation;
-  AssertFatal(ss_id, "searchSpaceOtherSystemInformation not present\n");
-  NR_SearchSpace_t *ss = NULL;
-  for (int i = 0; i < pdcch_common->commonSearchSpaceList->list.count; i++) {
-    if (pdcch_common->commonSearchSpaceList->list.array[i]->searchSpaceId == *ss_id)
-      ss = pdcch_common->commonSearchSpaceList->list.array[i];
-  }
-  AssertFatal(ss, "searchSpaceOtherSystemInformation not found\n");
+  const int slots_per_frame = cell->frame_structure.numb_slots_frame;
+  const int period_slot = (frame % NR_OTHER_SI_PERIOD_FRAMES) * slots_per_frame + slot;
+  const int payload_idx = period_slot / NR_OTHER_SI_WINDOW_SLOTS;
+  if (payload_idx >= (int)sizeofArray(si->occasions))
+    return;
+  const int window_slot = period_slot % NR_OTHER_SI_WINDOW_SLOTS;
+  const NR_other_si_occasion_t *occasion = &si->occasions[payload_idx][window_slot];
+  if (!occasion->tda_mask)
+    return;
 
-  NR_SI_SchedulingInfo_v1700_t *schedInfo17 = NULL;
-  if (sib1->nonCriticalExtension) {
-    NR_SIB1_v1610_IEs_t *sib1_v1610 = sib1->nonCriticalExtension;
-    if (sib1_v1610 && sib1_v1610->nonCriticalExtension && sib1_v1610->nonCriticalExtension->nonCriticalExtension) {
-      NR_SIB1_v1700_IEs_t *sib1_v17 = sib1_v1610->nonCriticalExtension->nonCriticalExtension;
-      schedInfo17 = sib1_v17->si_SchedulingInfo_v1700;
-    }
+  const int window_start = frame * slots_per_frame + slot - window_slot;
+  if (si->window_start != window_start) {
+    si->window_start = window_start;
+    si->sent_ssbs = 0;
   }
+  const int ssb_index = occasion->ssb_index;
+  const uint64_t ssb_bit = UINT64_C(1) << ssb_index;
+  if ((si->sent_ssbs & ssb_bit) || cell->type0_PDCCH_CSS_config[ssb_index].num_rbs == 0)
+    return;
 
-  int n_slots_frame = cell->frame_structure.numb_slots_frame;
-  int window_length_sl = 5 << schedInfo->si_WindowLength;
-  int window_length_f = (window_length_sl / n_slots_frame) + ((window_length_sl % n_slots_frame) > 0);
-  int num_ssb = cc->num_active_ssb;
-  // number of PDCCH monitoring occasions in SI-window
-  int period, offset;
-  get_monitoring_period_offset(ss, &period, &offset);
-  // The UE assumes that, in the SI window, PDCCH for an SI message is transmitted
-  // in at least one PDCCH monitoring occasion corresponding to each transmitted SSB
-  // frame and slot relative to start of window
-  // The [x×N+K]th PDCCH monitoring occasion(s) for SI message in SI-window corresponds to the Kth transmitted SSB
-  // in our implmentation we transmit only once per SSB per window so N = 1
-  // Section 5.2.2.3.2 of 38.331
-  int temp_slot = offset % n_slots_frame;
-  int temp_frame = offset / n_slots_frame;
-  int rel_slot[num_ssb];
-  int rel_frame[num_ssb];
-  int ssb = 0;
-  while (ssb < num_ssb) {
-    AssertFatal(temp_frame < window_length_f, "Couldn't fit %d SSB in window length of %d slots\n", num_ssb, window_length_sl);
-    if (is_dl_slot(temp_slot, &cell->frame_structure)) {
-      rel_slot[ssb] = temp_slot;
-      rel_frame[ssb] = temp_frame;
-      ssb++;
-    }
-    temp_frame += (temp_slot + period) / n_slots_frame;
-    temp_slot = (temp_slot + period) % n_slots_frame;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  const int num_total_bytes = cc->other_sib_bcch_length[payload_idx];
+  nfapi_nr_dl_tti_request_body_t *dl_req = &DL_req->dl_tti_request_body;
+  if (num_total_bytes <= 0 || (size_t)num_total_bytes > sizeof(cc->other_sib_bcch_pdu[payload_idx])
+      || dl_req->nPDUs + 2 > NFAPI_NR_MAX_DL_TTI_PDUS || TX_req->Number_of_PDUs >= NFAPI_NR_MAX_TX_REQUEST_PDUS)
+    return;
+
+  const int beam_index = get_beam_from_ssbidx(cell, ssb_index);
+  const NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frame, slot, beam_index, slots_per_frame);
+  if (beam.idx < 0)
+    return;
+
+  NR_sched_pdcch_t pdcch = si->pdcch;
+  pdcch.BWPStart = si->pdcch_vrb_start;
+  const int cce_index = find_pdcch_candidate(cell, si->aggregation, si->num_candidates, beam.idx, &pdcch, si->coreset, 0);
+  uint16_t *vrb_map = cc->vrb_map[beam.idx];
+  const int ntx_req = TX_req->Number_of_PDUs;
+  nfapi_nr_pdu_t *tx_req = &TX_req->pdu_list[ntx_req];
+  NR_sched_pdsch_t sched_pdsch_otherSI;
+  if (cce_index < 0 || !allocate_other_si_pdsch(si, occasion->tda_mask, num_total_bytes, vrb_map, &sched_pdsch_otherSI)
+      || sched_pdsch_otherSI.tb_size > sizeof(tx_req->TLVs[0].value.direct)) {
+    reset_beam_status(&cell->beam_info, frame, slot, beam_index, slots_per_frame, beam.new_beam);
+    return;
   }
 
-  for (int ssb = 0; ssb < num_ssb; ssb++) {
-    for (int i = 0; i < schedInfo->schedulingInfoList.list.count; i++) {
-      NR_SchedulingInfo_t *schedulingInfo = schedInfo->schedulingInfoList.list.array[i];
-      if (test_other_sib_sched_occasion(i + 1,
-                                        window_length_sl,
-                                        schedulingInfo->si_Periodicity,
-                                        n_slots_frame,
-                                        frame,
-                                        slot,
-                                        rel_frame[ssb],
-                                        rel_slot[ssb]))
-        continue;
-
-      other_sib_sched_control(cell, frame, slot, cc->ssb_index[ssb], ss, DL_req, TX_req, 0);
-    }
-    if (!schedInfo17)
-      continue;
-    for (int i = 0; i < schedInfo17->schedulingInfoList2_r17.list.count; i++) {
-      NR_SchedulingInfo2_r17_t *schedulingInfo2_r17 = schedInfo17->schedulingInfoList2_r17.list.array[i];
-      if (test_other_sib_sched_occasion(schedulingInfo2_r17->si_WindowPosition_r17,
-                                        window_length_sl,
-                                        schedulingInfo2_r17->si_Periodicity_r17,
-                                        n_slots_frame,
-                                        frame,
-                                        slot,
-                                        rel_frame[ssb],
-                                        rel_slot[ssb]))
-        continue;
-
-      other_sib_sched_control(cell, frame, slot, cc->ssb_index[ssb], ss, DL_req, TX_req, 1);
-    }
+  // PDCCH and PDSCH use disjoint symbols, so both allocations can be checked before either is committed.
+  fill_pdcch_vrb_map(cell, &pdcch, cce_index, si->aggregation, beam.idx);
+  const NR_tda_info_t *tda_info = &sched_pdsch_otherSI.tda_info;
+  const uint16_t pdsch_symbols = SL_to_bitmap(tda_info->startSymbolIndex, tda_info->nrOfSymbols);
+  for (int rb = 0; rb < sched_pdsch_otherSI.rbSize; rb++) {
+    vrb_map[sched_pdsch_otherSI.bwp_info.bwpStart + sched_pdsch_otherSI.rbStart + rb] |= pdsch_symbols;
   }
+  sched_pdsch_otherSI.ant_port_idx.numSpatialStreamIndices = 1;
+  sched_pdsch_otherSI.ant_port_idx.spatialStreamIndices[0] = cell->radio_config.spatial_stream_index[beam.idx];
+
+  // The RB search may end at the carrier edge. DCI 1_0 still uses the full CORESET0 width.
+  sched_pdsch_otherSI.bwp_info.bwpSize = cell->cset0_bwp_size;
+  int pdu_index = cell->pdu_index++;
+  nr_fill_nfapi_dl_SIB_pdu(cell,
+                           &sched_pdsch_otherSI,
+                           &si->pdcch,
+                           si->ss,
+                           si->coreset,
+                           si->aggregation,
+                           cce_index,
+                           dl_req,
+                           pdu_index,
+                           false,
+                           beam_index);
+
+  const uint8_t *sib_bcch_pdu = cc->other_sib_bcch_pdu[payload_idx];
+  uint8_t *tb = (uint8_t *)tx_req->TLVs[0].value.direct;
+  memcpy(tb, sib_bcch_pdu, num_total_bytes);
+  memset(tb + num_total_bytes, 0, sched_pdsch_otherSI.tb_size - num_total_bytes);
+  tx_req->PDU_index = pdu_index;
+  tx_req->num_TLV = 1;
+  tx_req->TLVs[0].tag = 0;
+  tx_req->TLVs[0].length = sched_pdsch_otherSI.tb_size;
+  tx_req->PDU_length = compute_PDU_length(tx_req->num_TLV, tx_req->TLVs[0].length);
+  TX_req->Number_of_PDUs++;
+  TX_req->SFN = frame;
+  TX_req->Slot = slot;
+  si->sent_ssbs |= ssb_bit;
+
+  LOG_D(NR_MAC, "(%d.%d) otherSIB payload %d transmission for SSB index %d\n", frame, slot, payload_idx, ssb_index);
+  T(T_GNB_MAC_DL_PDU_WITH_DATA,
+    T_INT(0),
+    T_INT(0),
+    T_INT(SI_RNTI),
+    T_INT(frame),
+    T_INT(slot),
+    T_INT(0), // harq_pid
+    T_BUFFER(sib_bcch_pdu, num_total_bytes));
 }

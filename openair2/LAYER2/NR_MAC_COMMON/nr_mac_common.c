@@ -3768,6 +3768,34 @@ bool is_periodic_occasion(int frame, int slot, int slots_per_frame, int period, 
   return (slots_per_frame * frame + slot - offset) % period == 0;
 }
 
+uint16_t nr_si_pdcch_monitoring_occasions(const frame_structure_t *fs,
+                                          int abs_slot,
+                                          int period,
+                                          int offset,
+                                          int duration,
+                                          uint16_t monitoring_symbols,
+                                          int coreset_duration)
+{
+  if (period <= 0 || coreset_duration <= 0 || (abs_slot + period - offset) % period >= duration)
+    return 0;
+
+  // TS 38.331 clause 5.2.2.3.2 excludes monitoring occasions that overlap configured UL symbols.
+  int non_ul_symbols = NR_SYMBOLS_PER_SLOT;
+  if (fs->frame_type == TDD) {
+    const tdd_bitmap_t *bm = &fs->period_cfg.tdd_slot_bitmap[abs_slot % fs->numb_slots_period];
+    if (bm->slot_type == TDD_NR_UPLINK_SLOT)
+      return 0;
+    if (bm->slot_type == TDD_NR_MIXED_SLOT)
+      non_ul_symbols -= bm->num_ul_symbols;
+  }
+  if (coreset_duration > non_ul_symbols)
+    return 0;
+
+  // The monitoring bitmap starts with symbol 0 at the most significant bit.
+  const int num_starts = non_ul_symbols - coreset_duration + 1;
+  return monitoring_symbols & SL_to_bitmap(NR_SYMBOLS_PER_SLOT - num_starts, num_starts);
+}
+
 uint8_t get_BG(uint32_t A, uint16_t R)
 {
   float code_rate = (float) R / 10240.0f;

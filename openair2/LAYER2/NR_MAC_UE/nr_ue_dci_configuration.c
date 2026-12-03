@@ -78,15 +78,15 @@ static NR_ControlResourceSet_t *ue_get_coreset(const NR_BWP_PDCCH_t *config, con
   return coreset;
 }
 
-static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
-                           fapi_nr_dl_config_request_t *dl_config,
-                           const int rnti_type,
-                           const int slot,
-                           const NR_SearchSpace_t *ss)
+static fapi_nr_dl_config_dci_dl_pdu_rel15_t *config_dci_pdu(NR_UE_MAC_INST_t *mac,
+                                                            fapi_nr_dl_config_request_t *dl_config,
+                                                            const int rnti_type,
+                                                            const int slot,
+                                                            const NR_SearchSpace_t *ss)
 {
   if (!mac->mib) {
     LOG_E(MAC, "Incoherent call to dci configuration while mib decode not yet available\n");
-    return;
+    return NULL;
   }
   const NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
   const NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
@@ -214,7 +214,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
                                     mac->type0_PDCCH_CSS_config.num_rbs,
                                     alt_size);
     if (dci_size == 0)
-      return;
+      return NULL;
     rel15->dci_length_options[i] = dci_size;
   }
 
@@ -236,7 +236,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
           ss->searchSpaceId,
           monitoringSymbols,
           monitoringSymbols ? monitoringSymbols->size : 0);
-    return;
+    return NULL;
   }
 
   switch(rnti_type) {
@@ -302,7 +302,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
   // not scheduling DCI reception if there are no candidates
   if (rel15->number_of_candidates == 0) {
     LOG_E(NR_MAC, "No candidates in this DCI, not scheduling it");
-    return;
+    return NULL;
   }
 
   #ifdef DEBUG_DCI
@@ -323,6 +323,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
   // add DCI
   dl_config->dl_config_list[dl_config->number_pdus].pdu_type = FAPI_NR_DL_CONFIG_TYPE_DCI;
   dl_config->number_pdus += 1;
+  return rel15;
 }
 
 bool is_ss_monitor_occasion(const int frame, const int slot, const int slots_per_frame, const NR_SearchSpace_t *ss)
@@ -343,67 +344,98 @@ bool is_ss_monitor_occasion(const int frame, const int slot, const int slots_per
   return monitor;
 }
 
-static bool search_space_monitoring_ocasion_other_si(NR_UE_MAC_INST_t *mac,
-                                                     const NR_SearchSpace_t *ss,
-                                                     const int abs_slot,
-                                                     const int frame,
-                                                     const int slot,
-                                                     const int slots_per_frame)
+// Number of monitoring symbols in a run of slots, using their counts over one TDD pattern.
+static int si_symbol_count(const int *prefix, int pattern, int first_slot, int length)
 {
-  const int duration = ss->duration ? *ss->duration : 1;
+  const int start = first_slot % pattern;
+  const int end = start + length;
+  return end / pattern * prefix[pattern] + prefix[end % pattern] - prefix[start];
+}
+
+static int count_previous_si_occasions(const frame_structure_t *fs,
+                                       int abs_slot,
+                                       int window_slot,
+                                       int period,
+                                       int offset,
+                                       int duration,
+                                       uint16_t symbols,
+                                       int coreset_duration)
+{
+  // Both slot patterns repeat within an SFN cycle. Add a cycle to keep the window start nonnegative at SFN 0.
+  const int end = abs_slot + MAX_FRAME_NUMBER * fs->numb_slots_frame;
+  const int start = end - window_slot;
+  const int pattern = fs->frame_type == FDD ? 1 : fs->numb_slots_period;
+  int prefix[MAX_NUM_SLOTS_ALLOWED + 1] = {0};
+  for (int i = 0; i < pattern; i++) {
+    uint16_t allowed = nr_si_pdcch_monitoring_occasions(fs, i, 1, 0, 1, symbols, coreset_duration);
+    prefix[i + 1] = prefix[i] + __builtin_popcount(allowed);
+  }
+
+  // Count complete monitoring periods in groups with the same TDD phase, then trim the two ends of the window.
+  const int leading = (start + period - offset) % period;
+  const int origin = start - leading;
+  const int periods = (end - origin) / period;
+  const int tail = (end - origin) % period;
+  duration = min(duration, period);
+  int count = si_symbol_count(prefix, pattern, end - tail, min(tail, duration))
+              - si_symbol_count(prefix, pattern, origin, min(leading, duration));
+  for (int j = 0; j < min(periods, pattern); j++) {
+    const int repeats = 1 + (periods - 1 - j) / pattern;
+    count += repeats * si_symbol_count(prefix, pattern, origin + j * period, duration);
+  }
+  return count;
+}
+
+// TS 38.331 clause 5.2.2.3.2 associates successive monitoring occasions with the transmitted SSBs.
+static uint16_t other_si_monitoring_symbols(const NR_UE_MAC_INST_t *mac,
+                                            const NR_BWP_PDCCH_t *pdcch,
+                                            const NR_SearchSpace_t *ss,
+                                            int si_idx,
+                                            int frame,
+                                            int slot,
+                                            int slots_per_frame)
+{
+  const si_schedinfo_config_t *config = mac->si_SchedInfo.si_SchedInfo_list.array[si_idx];
+  const int window_length = 5 << mac->si_SchedInfo.si_WindowLength;
+  const int period_slots = (8 << config->si_Periodicity) * slots_per_frame;
+  const int window_start = (config->si_WindowPosition - 1) * window_length;
+  const int abs_slot = frame * slots_per_frame + slot;
+  const int window_slot = (abs_slot + period_slots - window_start) % period_slots;
+  if (window_start >= period_slots || window_slot >= window_length)
+    return 0;
+  if (!ss || !ss->monitoringSlotPeriodicityAndOffset || !ss->monitoringSymbolsWithinSlot || !ss->monitoringSymbolsWithinSlot->buf
+      || ss->monitoringSymbolsWithinSlot->size < 2)
+    return 0;
+
+  const uint16_t symbols = nr_pdcch_monitoring_symbols_mask(ss->monitoringSymbolsWithinSlot, NR_SYMBOLS_PER_SLOT);
+  if (ss->searchSpaceId == 0)
+    return is_ss_monitor_occasion(frame, slot, slots_per_frame, ss) ? symbols : 0;
+
+  const int num_ssb = mac->ssb_list.nb_tx_ssb;
+  const int ssb_index = mac->ssb_list.nb_ssb_per_index[mac->mib_ssb];
+  if (num_ssb == 0 || ssb_index < 0)
+    return 0;
+
   int period, offset;
   get_monitoring_period_offset(ss, &period, &offset);
-  for (int i = 0; i < duration; i++) {
-    if (is_periodic_occasion(frame, slot, slots_per_frame, period, offset + i)) {
-      int N = mac->ssb_list.nb_tx_ssb;
-      int K = mac->ssb_list.nb_ssb_per_index[mac->mib_ssb];
-      // numbering current frame and slot in terms of monitoring occasions in window
-      int rel_slot = abs_slot - mac->si_SchedInfo.si_window_start;
-      int current_monitor_occasion = (rel_slot % period) + (duration * rel_slot / period);
-      return current_monitor_occasion % N == K;
+  const int duration = ss->duration ? *ss->duration : 1;
+  const int coreset_id = *ss->controlResourceSetId;
+  const NR_ControlResourceSet_t *coreset = coreset_id ? ue_get_coreset(pdcch, coreset_id) : mac->coreset0;
+  const frame_structure_t *fs = &mac->frame_structure;
+  const uint16_t current = nr_si_pdcch_monitoring_occasions(fs, abs_slot, period, offset, duration, symbols, coreset->duration);
+  if (!current || num_ssb == 1)
+    return current;
+
+  int occasion = count_previous_si_occasions(fs, abs_slot, window_slot, period, offset, duration, symbols, coreset->duration);
+  uint16_t selected = 0;
+  for (int bit = NR_SYMBOLS_PER_SLOT - 1; bit >= 0; --bit) {
+    if (current & (1 << bit)) {
+      if (occasion % num_ssb == ssb_index)
+        selected |= 1 << bit;
+      ++occasion;
     }
   }
-
-  return false;
-}
-
-static bool is_window_valid(NR_UE_MAC_INST_t *mac, int window_slots, int abs_slot, int slots_per_frame)
-{
-  if (mac->si_SchedInfo.si_window_start == -1) {
-    // out of window
-    return false;
-  } else if ((abs_slot - mac->si_SchedInfo.si_window_start + MAX_FRAME_NUMBER * slots_per_frame)
-                 % (MAX_FRAME_NUMBER * slots_per_frame)
-             >= window_slots) {
-    // window expired
-    mac->si_SchedInfo.si_window_start = -1;
-    return false;
-  }
-  return true;
-}
-
-static bool monitor_dci_for_other_SI(NR_UE_MAC_INST_t *mac,
-                                     const NR_SearchSpace_t *ss,
-                                     const int si_idx,
-                                     const int slots_per_frame,
-                                     const int frame,
-                                     const int slot)
-{
-  // according to 5.2.2.3.2 in 331
-  const int abs_slot = frame * slots_per_frame + slot;
-  const si_schedinfo_config_t *config = mac->si_SchedInfo.si_SchedInfo_list.array[si_idx];
-  const int window_slots = 5 << mac->si_SchedInfo.si_WindowLength;
-  const int x = (config->si_WindowPosition - 1) * window_slots;
-  const int T = 8 << config->si_Periodicity; // radio frame periodicity
-
-  if (mac->si_SchedInfo.si_window_start == -1) {
-    if ((frame % T) == (x / slots_per_frame) && (slot == x % slots_per_frame))
-      mac->si_SchedInfo.si_window_start = abs_slot; // in terms of absolute slot number
-  }
-  if (is_window_valid(mac, window_slots, abs_slot, slots_per_frame))
-    return search_space_monitoring_ocasion_other_si(mac, ss, abs_slot, frame, slot, slots_per_frame);
-
-  return false;
+  return selected;
 }
 
 /** @brief Per-TTI PF/PO check for paging DCI monitoring (TS 38.213 §10.1, TS 38.304 §7.1).
@@ -554,17 +586,19 @@ void ue_dci_configuration(NR_UE_MAC_INST_t *mac, fapi_nr_dl_config_request_t *dl
     }
   }
 
-  for (int i = 0; i < MAX_SI_GROUPS; i++) {
+  for (int i = 0; i < min(MAX_SI_GROUPS, mac->si_SchedInfo.si_SchedInfo_list.count); i++) {
     if (!mac->get_otherSI[i])
       continue;
     // If searchSpaceOtherSystemInformation is set to zero,
     // PDCCH monitoring occasions for SI message reception in SI-window
     // are same as PDCCH monitoring occasions for SIB1
     const NR_SearchSpace_t *ss = get_common_search_space(mac, pdcch_config->otherSI_SS_id == -1 ? 0 : pdcch_config->otherSI_SS_id);
-    // TODO configure SI-window
-    if (monitor_dci_for_other_SI(mac, ss, i, slots_per_frame, frame, slot)) {
+    const uint16_t symbols = other_si_monitoring_symbols(mac, pdcch_config, ss, i, frame, slot, slots_per_frame);
+    if (symbols) {
       LOG_D(NR_MAC_DCI, "Monitoring DCI for other SIs in frame %d slot %d\n", frame, slot);
-      config_dci_pdu(mac, dl_config, TYPE_SI_RNTI_, slot, ss);
+      fapi_nr_dl_config_dci_dl_pdu_rel15_t *dci = config_dci_pdu(mac, dl_config, TYPE_SI_RNTI_, slot, ss);
+      if (dci)
+        dci->coreset.StartSymbolBitmap = symbols;
     }
   }
   RA_config_t *ra = &mac->ra;
