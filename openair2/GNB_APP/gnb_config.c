@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <complex.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -26,6 +27,7 @@
 #include "asn_SEQUENCE_OF.h"
 #include "asn_codecs.h"
 #include "asn_internal.h"
+#include "LAYER2/NR_MAC_COMMON/nr_mac_common.h"
 #include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "common/5g_platform_types.h"
@@ -924,7 +926,7 @@ bool is_pattern2_config(paramdef_t *param)
   return true;
 }
 
-static NR_ServingCellConfigCommon_t *get_scc_config(int idx)
+static NR_ServingCellConfigCommon_t *get_scc_config(int idx, const paramdef_t *gnb_p)
 {
   NR_ServingCellConfigCommon_t *scc = calloc_or_fail(1, sizeof(*scc));
   uint64_t ssb_bitmap=0xff;
@@ -1009,6 +1011,17 @@ static NR_ServingCellConfigCommon_t *get_scc_config(int idx)
   NR_SearchSpace_t *ss2 = rrc_searchspace_config(true, 2, 0, css_num_agg_level_candidates);
   asn1cSeqAdd(&pcc->commonSearchSpaceList->list, ss2);
   NR_SearchSpace_t *ss3 = rrc_searchspace_config(true, 3, 0, css_num_agg_level_candidates);
+  const int64_t period = *gnb_p[GNB_OTHER_SI_PERIOD_IDX].i64ptr;
+  const int64_t offset = *gnb_p[GNB_OTHER_SI_OFFSET_IDX].i64ptr;
+  if (period <= 0 || period > 2560 || offset < 0 || offset >= period
+      || !set_monitoring_periodicity_offset(ss3, period, offset)) {
+    CONFIG_PRINTF_ERROR("Invalid %s.[%d] settings " GNB_CONFIG_STRING_OTHER_SI_PERIOD "=%" PRId64
+                        " and " GNB_CONFIG_STRING_OTHER_SI_OFFSET "=%" PRId64 "\n",
+                        GNB_CONFIG_STRING_GNB_LIST,
+                        idx,
+                        period,
+                        offset);
+  }
   asn1cSeqAdd(&pcc->commonSearchSpaceList->list, ss3);
 
   asn1cCallocOne(pcc->searchSpaceSIB1,  0);
@@ -1975,7 +1988,7 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
     char aprefix[MAX_OPTNAME_SIZE * 2 + 8];
     snprintf(aprefix, sizeof(aprefix), "%s.[%d].%s", GNB_CONFIG_STRING_GNB_LIST, idx, GNB_CONFIG_STRING_TIMERS_CONFIG);
     GET_PARAMS(Timers_Params, GNB_TIMERS_PARAMS_DESC, aprefix);
-    NR_ServingCellConfigCommon_t *scc = get_scc_config(idx);
+    NR_ServingCellConfigCommon_t *scc = get_scc_config(idx, GNBParamList.paramarray[idx]);
     nr_cell_sched_t *cell = nr_mac_cell_alloc(nrmac, scc);
     const int bw = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
 

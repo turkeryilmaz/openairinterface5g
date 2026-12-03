@@ -1545,11 +1545,9 @@ void get_monitoring_period_offset(const NR_SearchSpace_t *ss, int *period, int *
   }
 }
 
-void set_monitoring_periodicity_offset(NR_SearchSpace_t *ss,
-                                       uint16_t period,
-                                       uint16_t offset) {
-
-  switch(period) {
+bool set_monitoring_periodicity_offset(NR_SearchSpace_t *ss, uint16_t period, uint16_t offset)
+{
+  switch (period) {
     case 1:
       ss->monitoringSlotPeriodicityAndOffset->present = NR_SearchSpace__monitoringSlotPeriodicityAndOffset_PR_sl1;
       break;
@@ -1607,13 +1605,13 @@ void set_monitoring_periodicity_offset(NR_SearchSpace_t *ss,
       break;
     case 2560:
       ss->monitoringSlotPeriodicityAndOffset->present = NR_SearchSpace__monitoringSlotPeriodicityAndOffset_PR_sl2560;
-      ss->monitoringSlotPeriodicityAndOffset->choice.sl2560 = offset;      break;
-  default:
-    AssertFatal(1==0,"Invalid monitoring slot periodicity value\n");
-    break;
+      ss->monitoringSlotPeriodicityAndOffset->choice.sl2560 = offset;
+      break;
+    default:
+      return false;
   }
+  return true;
 }
-
 
 nr_prach_info_t get_nr_prach_occasion_info_from_index(uint8_t index, frequency_range_t freq_range, uint8_t unpaired)
 {
@@ -4249,7 +4247,7 @@ void fill_searchSpaceZero(NR_SearchSpace_t *ss0, int slots_per_frame, NR_Type0_P
   *ss0->controlResourceSetId = 0;
   if(ss0->monitoringSlotPeriodicityAndOffset == NULL)
     ss0->monitoringSlotPeriodicityAndOffset = calloc(1, sizeof(*ss0->monitoringSlotPeriodicityAndOffset));
-  set_monitoring_periodicity_offset(ss0,periodicity,offset);
+  AssertFatal(set_monitoring_periodicity_offset(ss0, periodicity, offset), "Invalid monitoring slot periodicity value\n");
   const uint32_t duration = type0_PDCCH_CSS_config->search_space_duration;
   if (duration==1)
     ss0->duration = NULL;
