@@ -339,6 +339,12 @@ configuration](../RRC/rrc-usage.md) as well for SIB configuration.
   **32 is i Rel-17 feature**)
 - `du_sibs` (default `[]`): list of SIBs to transmit in the cell. Currently,
   SIB19 (for NTN) is supported.
+- `other_si_monitoring_periodicity` and `other_si_monitoring_offset` (in slots,
+  defaults 1 and 0): set the PDCCH monitoring occasions for system information
+  after SIB1 in each `gNBs` entry. For example, a period of 2 and an offset of 1
+  select odd slots. Each SI window must have a downlink occasion for every
+  transmitted SSB where the control channel and SI payload fit. In mixed TDD
+  slots the gNB can use the shorter PDSCH allocation advertised in SIB1.
 
 | DL MIMO                        |`do_CSIRS`|`CSI_report_type`| CSI report Quantity                               |
 | ------------------------------ | -------- | --------------- | --------------------------------------------------|
