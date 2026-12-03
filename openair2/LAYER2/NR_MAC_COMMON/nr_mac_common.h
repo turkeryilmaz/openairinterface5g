@@ -387,6 +387,14 @@ bool csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
                        int *offset);
 
 bool is_periodic_occasion(int frame, int slot, int slots_per_frame, int period, int offset);
+// First-symbol mask of PDCCH monitoring occasions that avoid configured UL symbols, for normal CP.
+uint16_t nr_si_pdcch_monitoring_occasions(const frame_structure_t *fs,
+                                          int abs_slot,
+                                          int period,
+                                          int offset,
+                                          int duration,
+                                          uint16_t monitoring_symbols,
+                                          int coreset_duration);
 
 bool set_dl_ptrs_values(NR_PTRS_DownlinkConfig_t *ptrs_config,
                         uint16_t rbSize, uint8_t mcsIndex, uint8_t mcsTable,

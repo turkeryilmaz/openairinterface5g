@@ -48,6 +48,8 @@
 #include "NR_BCCH-BCH-Message.h"
 #include "NR_CellGroupConfig.h"
 #include "NR_BCCH-DL-SCH-Message.h"
+#include "NR_SI-SchedulingInfo.h"
+#include "NR_SchedulingInfo.h"
 #include "nr_radio_config.h"
 
 /* PHY */
@@ -524,6 +526,35 @@ typedef struct NR_pdsch_dmrs {
   nfapi_nr_dmrs_type_e dmrsConfigType;
   NR_PTRS_DownlinkConfig_t *phaseTrackingRS;
 } NR_pdsch_dmrs_t;
+
+enum {
+  NR_OTHER_SI_WINDOW_LENGTH = NR_SI_SchedulingInfo__si_WindowLength_s10,
+  NR_OTHER_SI_PERIODICITY = NR_SchedulingInfo__si_Periodicity_rf16,
+  NR_OTHER_SI_WINDOW_SLOTS = 5 << NR_OTHER_SI_WINDOW_LENGTH,
+  NR_OTHER_SI_PERIOD_FRAMES = 8 << NR_OTHER_SI_PERIODICITY,
+  NR_OTHER_SI_TDA_FIRST = 1,
+  NR_OTHER_SI_NUM_TDAS = 2,
+};
+
+typedef struct {
+  uint8_t ssb_index;
+  uint8_t tda_mask;
+} NR_other_si_occasion_t;
+
+typedef struct {
+  NR_SearchSpace_t *ss;
+  NR_ControlResourceSet_t *coreset;
+  NR_sched_pdcch_t pdcch;
+  uint16_t pdcch_vrb_start;
+  bwp_info_t bwp;
+  NR_tda_info_t tda[NR_OTHER_SI_NUM_TDAS];
+  NR_pdsch_dmrs_t dmrs[NR_OTHER_SI_NUM_TDAS];
+  int aggregation;
+  int num_candidates;
+  NR_other_si_occasion_t occasions[2][NR_OTHER_SI_WINDOW_SLOTS];
+  int window_start;
+  uint64_t sent_ssbs;
+} NR_sched_other_si_t;
 
 struct NR_UE_info;
 struct nr_cell_sched_s;
@@ -1347,7 +1378,7 @@ typedef struct nr_cell_sched_s {
 
   /// SIB1 and initial PDCCH scheduling state
   NR_sched_ctrl_sib1_t *sched_ctrlSIB1;
-  NR_sched_pdcch_t *sched_pdcch_otherSI;
+  NR_sched_other_si_t other_si;
   uint16_t cset0_bwp_start;
   uint16_t cset0_bwp_size;
   NR_Type0_PDCCH_CSS_config_t type0_PDCCH_CSS_config[MAX_NUM_OF_SSB];

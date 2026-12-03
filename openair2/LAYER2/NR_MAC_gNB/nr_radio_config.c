@@ -2827,10 +2827,10 @@ void update_SIB1_NR_SI(NR_BCCH_DL_SCH_Message_t *sib1_bcch, int num_sibs, int si
   NR_SI_SchedulingInfo_t *info = calloc(1, sizeof(*info));
   // TODO need to compute optimal SI-windowlength automatically
   //      based on the number of SSBs, TDD configuration and SS configuration
-  info->si_WindowLength = NR_SI_SchedulingInfo__si_WindowLength_s10;
+  info->si_WindowLength = NR_OTHER_SI_WINDOW_LENGTH;
   NR_SchedulingInfo_t *schedulingInfo = calloc(1, sizeof(*schedulingInfo));
   schedulingInfo->si_BroadcastStatus = NR_SchedulingInfo__si_BroadcastStatus_broadcasting;
-  schedulingInfo->si_Periodicity = NR_SchedulingInfo__si_Periodicity_rf16;
+  schedulingInfo->si_Periodicity = NR_OTHER_SI_PERIODICITY;
   bool reg_sib = false;
   NR_SchedulingInfo2_r17_t *schedulingInfo2_r17 = NULL;
   for (int i = 0; i < num_sibs; i++) {
@@ -2853,7 +2853,7 @@ void update_SIB1_NR_SI(NR_BCCH_DL_SCH_Message_t *sib1_bcch, int num_sibs, int si
       if (schedulingInfo2_r17 == NULL) {
         schedulingInfo2_r17 = calloc(1, sizeof(*schedulingInfo2_r17));
         schedulingInfo2_r17->si_BroadcastStatus_r17 = NR_SchedulingInfo2_r17__si_BroadcastStatus_r17_broadcasting;
-        schedulingInfo2_r17->si_Periodicity_r17 = NR_SchedulingInfo2_r17__si_Periodicity_r17_rf16;
+        schedulingInfo2_r17->si_Periodicity_r17 = NR_OTHER_SI_PERIODICITY;
         schedulingInfo2_r17->si_WindowPosition_r17 = 2;
       }
       NR_SIB_TypeInfo_v1700_t *mapping17 = calloc(1, sizeof(*mapping17));
