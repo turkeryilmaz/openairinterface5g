@@ -216,7 +216,8 @@ int main(void)
   for (unsigned int i = 0; i < RADIO_TX_LEVEL_MAX_SAMPLES * 2; ++i)
     maximum_buffer[i] = INT16_MIN;
   tx = radio_tx_sample_level(maximum_buffer, RADIO_TX_LEVEL_MAX_SAMPLES, 2048);
-  CHECK(tx.valid && tx.sum_squared_components == (UINT64_C(1) << 47) && tx.over_range_components == RADIO_TX_LEVEL_MAX_SAMPLES * 2);
+  CHECK(tx.valid && tx.sum_squared_components == (UINT64_C(1) << 31) * RADIO_TX_LEVEL_MAX_SAMPLES
+        && tx.over_range_components == RADIO_TX_LEVEL_MAX_SAMPLES * 2);
 
   radio_gain_sample_history_t *history = radio_gain_sample_history_create();
   CHECK(history);

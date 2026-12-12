@@ -3,7 +3,7 @@
 #define OAI_RADIO_TX_POWER_H
 #include "common/platform_types.h"
 #include "radio_gain_policy.h"
-#define RADIO_TX_POWER_MAX_SAMPLES 65536U
+#define RADIO_TX_POWER_MAX_SAMPLES RADIO_TX_FRAME_MAX_SAMPLES
 
 /* A profile is local to one physical connector and a verified operating range.
  * Its qualification is an operator/evidence decision, not a calibration implied

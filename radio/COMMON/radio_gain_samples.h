@@ -4,7 +4,7 @@
 #include "radio_gain.h"
 
 #define RADIO_GAIN_SAMPLE_HISTORY 256U
-#define RADIO_TX_LEVEL_MAX_SAMPLES 65536U
+#define RADIO_TX_LEVEL_MAX_SAMPLES RADIO_TX_FRAME_MAX_SAMPLES
 
 typedef struct {
   bool valid;

@@ -564,6 +564,29 @@ static bool radio_gain_retune(struct radio_gain_owner *owner, const radio_gain_r
   return true;
 }
 
+/* A failed gain command can still change the hardware. Keep its failure in
+ * the reply, but let later measurements use a fresh, timed RX readback. */
+static void radio_gain_refresh_rx(struct radio_gain_owner *owner, radio_gain_result_t state)
+{
+  radio_gain_channel_t previous, rx = {0};
+  if (!radio_gain_current_channel(owner, RADIO_GAIN_RX, &previous))
+    return;
+  state.device_time_valid = false;
+  radio_gain_begin_device_time_bracket(owner, previous.sample_rate_hz, &state);
+  if (!state.device_time_valid || owner->api.query(owner->device, RADIO_GAIN_RX, owner->rx_channel, &rx) != 0
+      || !radio_gain_channel_valid(&rx) || rx.sample_rate_hz != previous.sample_rate_hz || rx.frequency_hz != previous.frequency_hz
+      || rx.reported_db < previous.minimum_db || rx.reported_db > previous.maximum_db)
+    return;
+  radio_gain_finish_device_time_bracket(owner, previous.sample_rate_hz, &state);
+  if (!state.device_time_valid)
+    return;
+  state.reported_rx_db = rx.reported_db;
+  state.rx_gain_valid = true;
+  state.status = RADIO_GAIN_OK;
+  radio_gain_update_reported_gain(owner, RADIO_GAIN_RX, rx.reported_db);
+  radio_gain_snapshot_store(owner, &state);
+}
+
 static bool radio_gain_process_request(struct radio_gain_owner *owner,
                                        const radio_gain_request_t *request,
                                        radio_gain_result_t *result)
@@ -577,7 +600,11 @@ static bool radio_gain_process_request(struct radio_gain_owner *owner,
 
   switch (request->operation) {
     case RADIO_GAIN_SET_RX:
-      return radio_gain_set_gain(owner, request, RADIO_GAIN_RX, result);
+      if (!radio_gain_set_gain(owner, request, RADIO_GAIN_RX, result))
+        return false;
+      if (owner->host_rx_control && (!result->rx_gain_valid || !result->device_time_valid))
+        radio_gain_refresh_rx(owner, *result);
+      return true;
     case RADIO_GAIN_SET_TX:
       return radio_gain_set_gain(owner, request, RADIO_GAIN_TX, result);
     case RADIO_GAIN_RETUNE:

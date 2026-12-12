@@ -179,8 +179,6 @@ radio_gain_sample_context_t radio_gain_sample_lookup(const radio_gain_sample_his
   const uint64_t written = atomic_load_explicit(&history->written, memory_order_acquire);
   const uint64_t count = written < RADIO_GAIN_SAMPLE_HISTORY ? written : RADIO_GAIN_SAMPLE_HISTORY;
   int64_t uncovered_end = end_sample;
-  bool range_covered = false;
-  bool range_impossible = false;
   bool gain_consistent = true;
   bool have_gain = false;
   bool level_consistent = true;
@@ -219,12 +217,10 @@ radio_gain_sample_context_t radio_gain_sample_lookup(const radio_gain_sample_his
       }
     }
 
-    if (range_covered || range_impossible || entry.first_sample >= uncovered_end)
+    if (entry.first_sample >= uncovered_end)
       continue;
-    if (entry.end_sample < uncovered_end || entry.end_sample <= entry.first_sample) {
-      range_impossible = true;
-      continue;
-    }
+    if (entry.end_sample < uncovered_end || entry.end_sample <= entry.first_sample)
+      return result;
     if (!entry.valid) {
       gain_consistent = false;
     } else if (!have_gain) {
@@ -235,14 +231,14 @@ radio_gain_sample_context_t radio_gain_sample_lookup(const radio_gain_sample_his
       gain_consistent = false;
     }
 
-    if (entry.first_sample <= first_sample) {
-      range_covered = true;
-    } else {
-      uncovered_end = entry.first_sample;
-    }
+    uncovered_end = entry.first_sample;
+    /* Earlier reads cannot add to this range. The writer may already be
+     * reusing their entries while we read the most recent samples. */
+    if (uncovered_end <= first_sample)
+      break;
   }
 
-  if (!range_covered || range_impossible)
+  if (uncovered_end > first_sample)
     return result;
   if (gain_consistent && have_gain)
     result.valid = true;

@@ -105,8 +105,9 @@ static bool enter(openair0_device_t *device)
 {
   if (device == NULL || device != binding.device || atomic_load_explicit(&binding.closed, memory_order_acquire))
     return false;
-  atomic_fetch_add_explicit(&binding.users, 1, memory_order_acq_rel);
-  if (atomic_load_explicit(&binding.closed, memory_order_acquire)) {
+  /* Either shutdown sees this user or this callback sees the closed device. */
+  atomic_fetch_add(&binding.users, 1);
+  if (atomic_load(&binding.closed)) {
     atomic_fetch_sub_explicit(&binding.users, 1, memory_order_release);
     return false;
   }
@@ -124,7 +125,7 @@ static void leave(void)
 static void wait_for_users(void)
 {
   const struct timespec interval = {.tv_nsec = 100000};
-  while (atomic_load_explicit(&binding.users, memory_order_acquire) != 0)
+  while (atomic_load(&binding.users) != 0)
     (void)nanosleep(&interval, NULL);
 }
 
@@ -309,7 +310,7 @@ static bool policy_allowed_for_phase(const agc_options_t *options, radio_gain_de
  * producer. It may wait under the existing synchronous owner contract. Before
  * submitting, it drains and records a preceding asynchronous policy completion
  * while retaining the sole result-consumer token. */
-static int synchronous_request(radio_gain_request_t *request, radio_gain_result_t *result)
+static int synchronous_retune(const openair0_config_t *config)
 {
   bool expected = false;
   if (!atomic_compare_exchange_strong_explicit(&binding.request_consumer,
@@ -330,17 +331,30 @@ static int synchronous_request(radio_gain_request_t *request, radio_gain_result_
     goto done;
   finish_rx_phase_transition();
 
-  request->request_id = atomic_fetch_add_explicit(&binding.next_request, 1, memory_order_relaxed) + 1;
-  const radio_gain_status_t submitted = radio_gain_submit(binding.owner, request);
+  /* A pending RX gain change can advance the generation before we retune. */
+  radio_gain_result_t result;
+  if (!radio_gain_snapshot(binding.owner, &result)) {
+    status = -EAGAIN;
+    goto done;
+  }
+  const radio_gain_request_t request = {
+      .operation = RADIO_GAIN_RETUNE,
+      .generation = result.generation,
+      .rx_frequency_hz = config->rx_freq[0],
+      .tx_frequency_hz = config->tx_freq[0],
+      .tune_offset_hz = config->tune_offset,
+      .request_id = atomic_fetch_add_explicit(&binding.next_request, 1, memory_order_relaxed) + 1,
+  };
+  const radio_gain_status_t submitted = radio_gain_submit(binding.owner, &request);
   if (submitted != RADIO_GAIN_OK) {
     status = status_to_errno(submitted);
     goto done;
   }
 
   while (!atomic_load_explicit(&binding.closed, memory_order_acquire)) {
-    if (radio_gain_take_result(binding.owner, result)) {
-      record_result(result);
-      status = status_to_errno(result->status);
+    if (radio_gain_take_result(binding.owner, &result)) {
+      record_result(&result);
+      status = status_to_errno(result.status);
       goto done;
     }
     (void)nanosleep(&interval, NULL);
@@ -794,29 +808,27 @@ static int observe_write(openair0_device_t *device,
   if (!enter(device))
     return -ESHUTDOWN;
 
-  if (radio_gain_device_tx_actuating()
-      && (atomic_load_explicit(&binding.tx_fault, memory_order_acquire)
-          || !atomic_load_explicit(&binding.tx_mapping_valid, memory_order_acquire))) {
-    leave();
-    return -ERANGE;
-  }
-
   bool expected = false;
-  if (!atomic_compare_exchange_strong_explicit(&binding.tx_writer_active,
-                                               &expected,
-                                               true,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
+  if (!atomic_compare_exchange_strong(&binding.tx_writer_active, &expected, true)) {
     leave();
     return -EBUSY;
   }
-  if (atomic_load_explicit(&binding.tx_reconfiguration_active, memory_order_acquire)) {
+  if (atomic_load(&binding.tx_reconfiguration_active)) {
     atomic_store_explicit(&binding.tx_writer_active, false, memory_order_release);
     leave();
     return -EBUSY;
   }
 
-  if (radio_gain_device_tx_actuating()) {
+  const int burst = flags & 0xf;
+  const bool end_only = count == 0 && antennas == 1 && buffers && (burst == TX_BURST_END || burst == TX_BURST_END_NO_TIME_SPEC);
+  if (radio_gain_device_tx_actuating()
+      && (atomic_load_explicit(&binding.tx_fault, memory_order_acquire)
+          || !atomic_load_explicit(&binding.tx_mapping_valid, memory_order_acquire))) {
+    atomic_store_explicit(&binding.tx_writer_active, false, memory_order_release);
+    leave();
+    return -ERANGE;
+  }
+  if (radio_gain_device_tx_actuating() && !end_only) {
     const bool relative = relative_tx_selected();
     const uint32_t full_scale = relative ? binding.tx_relative.component_full_scale : binding.tx_profile.component_full_scale;
     const double peak_limit = relative ? binding.tx_relative.peak_limit_fs : binding.tx_profile.peak_limit_fs;
@@ -888,31 +900,21 @@ static int owner_set_frequency(openair0_device_t *device, openair0_config_t *con
     return -ESHUTDOWN;
 
   bool expected = false;
-  if (!atomic_compare_exchange_strong_explicit(&binding.tx_reconfiguration_active,
-                                               &expected,
-                                               true,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
+  if (!atomic_compare_exchange_strong(&binding.tx_reconfiguration_active, &expected, true)) {
     leave();
     return -EBUSY;
   }
 
   int status = -EBUSY;
-  if (!atomic_load_explicit(&binding.tx_seen, memory_order_acquire)
-      && !atomic_load_explicit(&binding.tx_writer_active, memory_order_acquire)
+  if (!atomic_load(&binding.tx_writer_active) && !atomic_load_explicit(&binding.tx_seen, memory_order_acquire)
       && (!relative_ue_tx_actuating() || !atomic_load_explicit(&binding.tx_relative_ue_anchor, memory_order_acquire))
       && radio_gain_set_tx_admission(binding.owner, false)) {
-    radio_gain_result_t snapshot;
-    if (radio_gain_snapshot(binding.owner, &snapshot)) {
-      radio_gain_request_t request = {
-          .operation = RADIO_GAIN_RETUNE,
-          .generation = snapshot.generation,
-          .rx_frequency_hz = config->rx_freq[0],
-          .tx_frequency_hz = config->tx_freq[0],
-          .tune_offset_hz = config->tune_offset,
-      };
-      atomic_store_explicit(&binding.tx_mapping_valid, false, memory_order_release);
-      status = synchronous_request(&request, &snapshot);
+    const bool was_valid = atomic_exchange_explicit(&binding.tx_mapping_valid, false, memory_order_acq_rel);
+    status = synchronous_retune(config);
+    if (status == -EBUSY || status == -ESTALE || status == -EAGAIN) {
+      /* The radio never started the retune. Keep its previous power mapping. */
+      atomic_store_explicit(&binding.tx_mapping_valid, was_valid, memory_order_release);
+    } else {
       radio_gain_channel_t rx, tx;
       const bool valid =
           status == 0 && radio_gain_channels(binding.owner, &rx, &tx)
@@ -923,8 +925,6 @@ static int owner_set_frequency(openair0_device_t *device, openair0_config_t *con
         radio_gain_owner_report_failure(binding.owner, RADIO_TX_REJECT_PROFILE);
         status = -ERANGE;
       }
-    } else {
-      status = -EAGAIN;
     }
   }
   atomic_store_explicit(&binding.tx_reconfiguration_active, false, memory_order_release);
@@ -959,14 +959,14 @@ static int owner_stop(openair0_device_t *device)
      * Do not lock, wait for ourselves, or release owner/backend storage under
      * that callback. A fatal non-return path intentionally leaks to process
      * exit; a normal returning path is completed by a later coordinator. */
-    atomic_store_explicit(&binding.closed, true, memory_order_release);
+    atomic_store(&binding.closed, true);
     radio_gain_owner_close(binding.owner);
     atomic_store_explicit(&binding.shutdown_deferred, true, memory_order_release);
     return 0;
   }
 
   pthread_mutex_lock(&shutdown_mutex);
-  atomic_store_explicit(&binding.closed, true, memory_order_release);
+  atomic_store(&binding.closed, true);
   radio_gain_owner_close(binding.owner);
   /* Stop backend activity only after callbacks that entered before close have
    * returned. This is non-real-time shutdown coordination. */
@@ -981,14 +981,14 @@ static void owner_end(openair0_device_t *device)
   if (device != binding.device)
     return;
   if (binding_callback_depth != 0) {
-    atomic_store_explicit(&binding.closed, true, memory_order_release);
+    atomic_store(&binding.closed, true);
     radio_gain_owner_close(binding.owner);
     atomic_store_explicit(&binding.shutdown_deferred, true, memory_order_release);
     return;
   }
 
   pthread_mutex_lock(&shutdown_mutex);
-  atomic_store_explicit(&binding.closed, true, memory_order_release);
+  atomic_store(&binding.closed, true);
   radio_gain_owner_close(binding.owner);
   wait_for_users();
   if (binding.owner) {

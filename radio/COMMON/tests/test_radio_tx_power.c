@@ -178,7 +178,7 @@ int main(void)
   for (unsigned i = 0; i < RADIO_TX_POWER_MAX_SAMPLES; ++i)
     maximum[i] = (c16_t){INT16_MIN, INT16_MIN};
   r = radio_tx_apply_power(maximum, RADIO_TX_POWER_MAX_SAMPLES, 32768, &profile, -6.020599913279624, 0, 0.9, 0.01, 0.03, true);
-  CHECK(r.status == RADIO_TX_POWER_OK && r.applied && r.input_energy == (UINT64_C(1) << 47));
+  CHECK(r.status == RADIO_TX_POWER_OK && r.applied && r.input_energy == (UINT64_C(1) << 31) * RADIO_TX_POWER_MAX_SAMPLES);
   CHECK(maximum[0].r == -11585 && maximum[RADIO_TX_POWER_MAX_SAMPLES - 1].i == -11585);
   radio_tx_profile_t qualified = {.power = profile,
                                   .id = "synthetic-unit-test",

@@ -14,6 +14,10 @@ extern "C" {
 #define OAI_RADIO_GAIN_ABI 1U
 #define OAI_RADIO_GAIN_SYMBOL "oai_radio_gain_get_api_v1"
 
+/* The reorder buffer can deliver a full 10 ms frame in one call. Even at
+ * 245.76 MS/s the sum of squared 16-bit I/Q components fits in 53 bits. */
+#define RADIO_TX_FRAME_MAX_SAMPLES 2457600U
+
 typedef enum { RADIO_GAIN_RX, RADIO_GAIN_TX } radio_gain_direction_t;
 typedef enum { RADIO_GAIN_SET_RX, RADIO_GAIN_SET_TX, RADIO_GAIN_RETUNE } radio_gain_operation_t;
 typedef enum {
