@@ -1032,6 +1032,24 @@ def _join_radio_tx_quality(power, quality):
                  component_full_scale=quality['component_full_scale'])
 
 
+class _SequenceOwners:
+    """Keep one byte per sequence in sparse pages. Zero is absent, 255 is ambiguous."""
+    def __init__(self):
+        self.pages = {}
+
+    def add(self, sequence, ring):
+        page, index = divmod(sequence, 256)
+        if page not in self.pages:
+            self.pages[page] = bytearray(256)
+        data = self.pages[page]
+        data[index] = ring + 1 if not data[index] and 0 <= ring < 64 else 255
+
+    def get(self, sequence):
+        page, index = divmod(sequence, 256)
+        data = self.pages.get(page)
+        return data[index] - 1 if data and 1 <= data[index] <= 64 else None
+
+
 def _proven_tx_group(power, sample, quality, sequence_owners):
     sequences = (power['power_sequence'], sample['sample_sequence'], quality['quality_sequence'])
     first, middle, last = sequences
@@ -1312,6 +1330,18 @@ def _write_tx_reference_outputs(output, ue_records, gnb_records, check_space=Non
     _write_csv(output / 'gnb_tx_reference.csv', GNB_TX_REFERENCE_FIELDS, gnb_records, check_space=check_space)
 
 
+def _timing_rows(path):
+    # The CSV header depends on which events occurred. Once it is known,
+    # read back the raw columns instead of keeping every decoded row in RAM.
+    with path.open(newline='') as source:
+        rows = csv.reader(source)
+        next(rows)
+        for row in rows:
+            if int(row[3]) in TIMING_LAYOUTS:
+                event = dict(zip(FIELDS[3:], map(int, row[3:])))
+                yield decode_radio_timing(dict(event, source_file=row[0], source_line=int(row[1])))
+
+
 def decode(directory, output, check_space=None):
     paths = list(directory.glob('oai-flight-recorder-*.ndjson'))
     if not paths:
@@ -1337,7 +1367,7 @@ def decode(directory, output, check_space=None):
     result['sampling_config'] = []
     # Global sequence ownership proves gaps are retained events from other rings.
     # A duplicate is explicitly ambiguous, even if both copies name the same ring.
-    sequence_owners = {}
+    sequence_owners = _SequenceOwners()
     radio_results = []
     radio_times = []
     radio_levels = []
@@ -1356,12 +1386,15 @@ def decode(directory, output, check_space=None):
     radio_tx_rejects = []
     radio_tx_level_events = []
     relative_tx_records = []
-    gnb_prach_records = []
-    timing_records = []
+    result.update(gnb_prach_records=0, gnb_prach_decisions=0, radio_timing_records=0)
+    timing_columns = set()
     repeat_fields = ('ring', 'device', 'code', 'channel', 'flags', 'repeat_count', 'sequence_first', 'sequence_last',
                      'mono_first_ns', 'mono_last_ns', 'device_ticks_first', 'device_ticks_last')
     with (output / 'events.csv').open('w', newline='') as dst, \
-            (output / 'radio_tx_async_repeats.csv').open('w', newline='') as repeats:
+            (output / 'radio_tx_async_repeats.csv').open('w', newline='') as repeats, \
+            (output / 'gnb_prach.csv').open('w', newline='') as prach_file:
+        prach_writer = csv.DictWriter(prach_file, fieldnames=GNB_PRACH_FIELDS)
+        prach_writer.writeheader()
         writer = csv.DictWriter(dst, fieldnames=FIELDS)
         writer.writeheader()
         repeat_writer = csv.DictWriter(repeats, fieldnames=('source_file', 'source_line', *repeat_fields))
@@ -1395,9 +1428,11 @@ def decode(directory, output, check_space=None):
                             if any(type(v) is not int for v in values.values()):
                                 raise ValueError()
                             sequence, ring = values['sequence'], values['ring']
-                            sequence_owners[sequence] = ring if sequence not in sequence_owners and 0 <= ring < 64 else None
+                            sequence_owners.add(sequence, ring)
                             name = NAMES.get(obj['event'], 'UNKNOWN')
                             writer.writerow(dict(source_file=path.name, source_line=number, name=name, **values))
+                            result['events'] += 1
+                            result['event_counts'][name] = result['event_counts'].get(name, 0) + 1
                             decoded = decode_radio_gain_event(values)
                             if decoded is not None:
                                 decoded['source_file'] = path.name
@@ -1453,14 +1488,15 @@ def decode(directory, output, check_space=None):
                                 relative_tx_records.append(relative)
                             prach = decode_gnb_prach(dict(values, source_file=path.name, source_line=number))
                             if prach is not None:
-                                gnb_prach_records.append(prach)
+                                prach_writer.writerow(prach)
+                                result['gnb_prach_records'] += 1
+                                result['gnb_prach_decisions'] += prach['record_type'] == 'decision'
                             timing = decode_radio_timing(dict(values, source_file=path.name, source_line=number))
                             if timing is not None:
-                                timing_records.append(timing)
+                                timing_columns.update(timing)
+                                result['radio_timing_records'] += 1
                             if values['event'] in (47, 48):
                                 radio_tx_level_events.append(dict(values, source_file=path.name, source_line=number))
-                            result['events'] += 1
-                            result['event_counts'][name] = result['event_counts'].get(name, 0) + 1
                         elif kind == 'async_repeat_summary':
                             values = {key: obj[key] for key in repeat_fields}
                             if (any(type(value) is not int for value in values.values())
@@ -1561,13 +1597,10 @@ def decode(directory, output, check_space=None):
     _write_csv(output / 'relative_tx.csv', RELATIVE_TX_FIELDS, relative_tx_records, check_space=check_space)
     result['relative_tx_records'] = len(relative_tx_records)
     result['relative_tx_erasures'] = sum(r['record_type'] == 'erasure' for r in relative_tx_records)
-    _write_csv(output / 'gnb_prach.csv', GNB_PRACH_FIELDS, gnb_prach_records, check_space=check_space)
-    result['gnb_prach_records'] = len(gnb_prach_records)
-    result['gnb_prach_decisions'] = sum(r['record_type'] == 'decision' for r in gnb_prach_records)
     timing_fields = ['source_file', 'source_line', 'event', 'name', 'ring', 'sequence', 'mono_ns', 'realtime_ns']
-    timing_fields += sorted({field for row in timing_records for field in row} - set(timing_fields))
-    _write_csv(output / 'radio_timing.csv', timing_fields, timing_records, check_space=check_space)
-    result['radio_timing_records'] = len(timing_records)
+    timing_fields += sorted(timing_columns - set(timing_fields))
+    timing_rows = _timing_rows(output / 'events.csv') if timing_columns else ()
+    _write_csv(output / 'radio_timing.csv', timing_fields, timing_rows, check_space=check_space)
     result['clean_footer_observed'] = len(result['footers']) == 1
     result['recorder_observations'] = {kind: list(rows.values()) for kind, rows in recorder_observations.items()}
     result['ordering'] = 'file order only; compare per-boot monotonic times, never assume continuous UTC'

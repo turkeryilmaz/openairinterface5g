@@ -663,6 +663,12 @@ rate or DRB state alone does not establish application delivery. Idle periods
 and absent receiver reports are observation gaps, not automatically failures
 or measured RF outages.
 
+After a bearer loss, `recovery.csv` counts the first positive local receiver
+interval reported after the UE has reported an active bearer again. A delayed
+iperf3 report while the bearer is down cannot end the outage. The timestamp
+records when the collector saw the report. It cannot identify the first
+packet that reached the receiver.
+
 Each attempt writes `summary.txt` and `summary.json`; recovery sessions also
 retain totals across attempts. The summary reports recorder footer/loss state,
 text-writer loss and available receiver evidence. An orderly footer can still
@@ -684,9 +690,10 @@ both captures to one analysis host for a combined report. A report-generation
 error is reported separately and does not change the OAI process exit status.
 Automatic generation runs in a separate process with a 1 GiB virtual-memory
 limit. If that limit prevents a large report, the capture remains available;
-regenerate manually on an analysis host with adequate memory. Display limits
-reduce the HTML size, but decoding still retains typed records and event-sequence
-ownership in memory, so smaller plot limits do not cap decoder memory usage.
+regenerate manually on an analysis host with adequate memory. The decoder
+writes PRACH rows as they arrive and reads timing records back from
+`events.csv` to build `radio_timing.csv`. Joining related records still uses
+memory. Reducing the number of plotted points only reduces the display size.
 
 For a combined offline report, `timeline.py` reads gNB and UE attempts or
 recovery-session directories and optional auxiliary core JSON Lines:

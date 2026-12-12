@@ -17,6 +17,15 @@ def _number(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _receiver_interval(event: dict[str, Any]) -> Optional[dict[str, Any]]:
+    row = event.get("interval")
+    if (event.get("kind") == "traffic_output" and not event.get("partial") and isinstance(row, dict)
+            and row.get("reporter") == "receiver" and row.get("receiver_report_available") is not False
+            and row.get("report_type") == "interval" and row.get("source") == "local_output"):
+        return row
+    return None
+
+
 def _traffic_outcome(event: dict[str, Any]) -> Optional[str]:
     if event.get("kind") == "traffic_launch_failed":
         return "failed"
@@ -261,10 +270,8 @@ class SessionSummary:
         self.traffic_failures += outcome == "failed"
         self.traffic_stops += outcome == "stopped"
         self.partial_output += kind in ("traffic_output_truncated", "traffic_output_incomplete")
-        row = event.get("interval")
-        if (kind != "traffic_output" or event.get("partial") or not isinstance(row, dict)
-                or row.get("reporter") != "receiver" or row.get("receiver_report_available") is False
-                or row.get("report_type") != "interval" or row.get("source") != "local_output"):
+        row = _receiver_interval(event)
+        if row is None:
             return
         direction = row.get("direction")
         now_ns = event.get("clock", {}).get("monotonic_ns")
@@ -461,7 +468,7 @@ class BoundedLogs:
             self.invalid_lines += 1
 
 
-def _paths(directory: Path, prefix: str, reader: BoundedLogs) -> list[Path]:
+def _paths(directory: Path, prefix: str, reader: BoundedLogs, limit: int = 256) -> list[Path]:
     try:
         entries = list(itertools.islice(directory.iterdir(), 1025))
     except OSError:
@@ -470,11 +477,11 @@ def _paths(directory: Path, prefix: str, reader: BoundedLogs) -> list[Path]:
     reader.limited |= len(entries) > 1024
     matches = [path for path in entries[:1024] if path.name.startswith(prefix) and
                path.suffix in (".log", ".ndjson") and not path.is_symlink()]
-    reader.limited |= len(matches) > 256
+    reader.limited |= len(matches) > limit
     def order(path: Path) -> tuple[str, int]:
         match = re.search(r"(\d+)\.(?:log|ndjson)$", path.name)
         return (path.name[:match.start()] if match else path.name, int(match[1]) if match else 0)
-    return sorted(matches, key=order)[:256]
+    return sorted(matches, key=order)[:limit]
 
 
 def _status(directory: Path, name: str = "status.json") -> dict[str, Any]:
@@ -529,9 +536,8 @@ def summarize_run(directory: Path, maximum_bytes: int = 64 * 1024 * 1024, *,
     maximum_received: Any = None
     gaps = failures = stops = partial_output = 0
     for event in reader.records(_paths(directory, "traffic.", reader)) if live is None else ():
-        interval = event.get("interval")
-        if (isinstance(interval, dict) and interval.get("reporter") == "receiver"
-                and interval.get("receiver_report_available") is not False):
+        interval = _receiver_interval(event)
+        if interval is not None:
             value = interval.get("bytes")
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 receiver_reports += 1
@@ -554,7 +560,8 @@ def summarize_run(directory: Path, maximum_bytes: int = 64 * 1024 * 1024, *,
     async_repeat_summaries = async_repeated_records = 0 if live is None else None
     losses: dict[str, int] = {}
     native_paths_reader = BoundedLogs()
-    recorder_paths = _paths(directory / "recorder", "oai-flight-recorder-", native_paths_reader)
+    # Keep the last rotation available for the independent footer check.
+    recorder_paths = _paths(directory / "recorder", "oai-flight-recorder-", native_paths_reader, limit=1024)
     reader.limited |= native_paths_reader.limited
     reader.unavailable_files += native_paths_reader.unavailable_files
     for event in reader.records(recorder_paths) if live is None else ():

@@ -8,7 +8,9 @@ Every event has event, a–f, ring, sequence, mono_ns and realtime_ns. Sequence 
 
 Events 129 and 130 share the existing per-cell 640 ms scheduler snapshot cadence,
 under the existing scheduler lock, bounded to 16 UEs. The identity packs RNTI in
-bits 0–15, cell ID in 16–31 and module ID in 32–47. Event 130 precedes the same
+bits 0–15, PHY ID in 16–31 and module ID in 32–47. The decoder retains the
+column name `cell_id` for compatibility. The PHY ID comes from the slot
+indication and need not equal the physical cell identity (PCI). Event 130 precedes the same
 UE's counter records. Its generation is assigned once per UE object and is not
 reused during that MAC instance's lifetime. Combine it with the capture/attempt,
 module and cell; never treat it as a cross-host or permanent subscriber identity.
@@ -98,8 +100,8 @@ its summary, without adding per-event loss counts again to the process footer.
 
 | ID/name | a | b | c | d | e | f |
 |---|---|---|---|---|---|---|
-|129 GNB_UE_BLER|RNTI/cell/module identity|UE context generation|DL BLER in millionths|UL BLER in millionths|DL scheduled count at last update|UL scheduled count at last update|
-|130 GNB_UE_CONTEXT|RNTI/cell/module identity|UE context generation|frame|DL maximum HARQ attempts|UL maximum HARQ attempts|reserved|
+|129 GNB_UE_BLER|RNTI/PHY/module identity|UE context generation|DL BLER in millionths|UL BLER in millionths|DL scheduled count at last update|UL scheduled count at last update|
+|130 GNB_UE_CONTEXT|RNTI/PHY/module identity|UE context generation|frame|DL maximum HARQ attempts|UL maximum HARQ attempts|reserved|
 |131 GNB_DL_HARQ_HIGH|RNTI|round 4|round 5|round 6|round 7|maximum attempts|
 |132 GNB_UL_HARQ_HIGH|RNTI|round 4|round 5|round 6|round 7|maximum attempts|
 |10 UE_SYNC|UE instance|1 success / 0 failure|HW slot offset on success|CFO Hz on success|RX sample offset on success|reserved|
@@ -112,7 +114,7 @@ its summary, without adding per-event loss counts again to the process footer.
 |17 UE_NAS|UE instance|0 RX,1 TX,2 ITTI dispatch,3 Registration Request construction,4 reject decision|message type or -1; ITTI ID for dispatch; cause for rejection|security result for RX, outer header for TX, 5GMM mode for dispatch, security-container flag for construction, policy for reject|length or 0; registration type for construction; wait seconds for reject|5GMM state|
 |18 UE_RRC_TIMER|UE instance|timer number|1 start,2 stop,3 expire|duration ms|RRC state|reserved|
 |19 UE_CONTROL|UE instance|1 RRC transition,2 RLF,3 idle fallback,4 NAS reject|old state or reject cause|new state or reject policy|release cause or raw T3346 (-1 absent)|reserved or raw T3502 (-1 absent)|
-|20 GNB_SLOT|gNB module|cell ID|SFN|slot|reserved|reserved|
+|20 GNB_SLOT|gNB module|PHY ID|SFN|slot|reserved|reserved|
 |21 GNB_UE_BYTES|PHY ID|RNTI|SFN|DL MAC SDU bytes|UL MAC SDU bytes|link failure flag (UL failure on older builds)|
 |22 GNB_UE_RADIO|RNTI|DL MCS|UL MCS|DL HARQ errors|UL HARQ errors|UL DTX|
 |23 GNB_RA|0 initiation,1 positive feedback,2 negative feedback,3 Msg3 exhausted|RNTI|SFN*1000+slot (slot placeholder 0 for stage 3)|RA-RNTI|RAPID or Msg3 round for stage 3|TA for stage 0, maxHARQ for stage 3|

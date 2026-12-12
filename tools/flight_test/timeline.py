@@ -365,6 +365,8 @@ def native_fields(event: dict, joined: dict | None = None) -> tuple[dict, list]:
         for key, name, unit, divisor in (("b", "PH", "dB", 1), ("c", "PCMAX", "dBm", 1),
                                          ("d", "PUCCH DTX", "count", 1), ("e", "mean RSRP", "dBm", 1),
                                          ("f", "mean SINR", "dB", 10)):
+            if key in ("b", "c") and integer(event["c"]) in (None, 0):
+                continue  # The scheduler has no power headroom report yet.
             value = integer(event[key])
             add("gNB " + name, value / divisor if value is not None else None, unit, entity)
     elif kind in (25, 26):
@@ -394,7 +396,7 @@ def native_fields(event: dict, joined: dict | None = None) -> tuple[dict, list]:
         56: (("reported_rx_gain_db", "SSB context reported gain", "gain setting dB"),),
         65: (("candidate_energy_db", "gNB PRACH candidate energy", "dB"), ("noise_i0_db", "gNB PRACH noise reference", "dB")),
         110: (("signal_noise_ratio_db", "gNB PUSCH signal/noise ratio", "dB"),),
-        111: (("ul_cqi_raw", "gNB PUSCH CQI raw", "raw CQI code"),),
+        111: () if typed.get("dtx") else (("ul_cqi_raw", "gNB PUSCH CQI raw", "raw CQI code"),),
     }
     for key, name, unit in typed_metrics.get(kind, ()):
         add(name, typed.get(key), unit, entity)
@@ -487,6 +489,7 @@ class Report:
         self.max_plot_series = max_plot_series
         self.warnings = Counter()
         self.inputs = []
+        self.decoded_dirs = []
         self.db = sqlite3.connect(output / "ordering.sqlite3")
         self.db.execute("PRAGMA temp_store=FILE")
         self.db.execute("PRAGMA cache_size=-8192")
@@ -561,6 +564,7 @@ class Report:
             recorder = attempt / "recorder"
             if recorder.is_dir() and any(recorder.glob("oai-flight-recorder-*.ndjson")):
                 decoded = self.output / "decoded" / capture / f"{ordinal:06d}"
+                self.decoded_dirs.append(decoded)
                 status = decoder.decode(recorder, decoded, check_space=self.check_space)
                 info["decoder"] = {"directory": str(decoded.relative_to(self.output)),
                     **{key: status.get(key) for key in ("files", "events", "invalid_lines", "unsupported_schema",
@@ -766,7 +770,7 @@ class Report:
     def export(self) -> tuple[int, int]:
         self.check_space()
         event_count = recovery_count = 0
-        state = {}
+        recovery_states = {}
         self.db.execute("CREATE TABLE rate_state(identity TEXT PRIMARY KEY,mono INTEGER,dl INTEGER,ul INTEGER,"
                         "generation INTEGER,epoch INTEGER,source TEXT,line INTEGER)")
         with (self.output / "events.csv").open("w", newline="") as csv_dst, \
@@ -820,18 +824,17 @@ class Report:
                 writer.writerow(dict(row, fields=packed(fields), metrics=packed(metrics)))
                 event_count += 1
                 for metric, value, unit, entity in metrics:
-                    # MCS snapshots share a bounded direction series; RNTI/cell/
-                    # lifetime remain in each point rather than being dropped by
-                    # a per-series entity limit.
-                    series = packed([capture, role, host, metric, "" if unit == "MCS index" else entity])
+                    # A new temporary RNTI for each access attempt should not
+                    # exhaust the plot limit. Each point carries its own RNTI.
+                    shared = unit == "MCS index" or kind in (13, 23, 110, 111)
+                    series = packed([capture, role, host, metric, "" if shared else entity])
                     family = packed([capture, role, host, metric])
                     self.db.execute("INSERT INTO points VALUES(?,?,?,?,?)", (series, family, unit, event_id, value))
-                key = (capture, attempt, domain, segment)
-                if state.get("key") != key:
-                    # Interleaved attempts conservatively lose state rather than bridge restarts.
-                    state = {"key": key, "ready": False, "accepts": 0, "loss": None, "seen": set()}
-                if mono is None or boot is None:
+                if (mono is None or boot is None
+                        or (name != "native_progress_snapshot" and not fields.get("local_receiver_interval_valid"))):
                     continue
+                key = (capture, attempt, domain, segment)
+                state = recovery_states.setdefault(key, {"ready": False, "accepts": 0, "loss": None, "seen": set()})
                 milestones = []
                 if name == "native_progress_snapshot":
                     values = fields.get("native_values", {})
@@ -850,7 +853,7 @@ class Report:
                         if ready and not state["ready"]:
                             milestones.append("DRB restored with PDU acceptance observed")
                         state["ready"] = ready
-                elif fields.get("local_receiver_interval_valid") and fields.get("delivery") == "observed_positive":
+                elif state["ready"] and fields.get("delivery") == "observed_positive":
                     milestones.append("first positive " + fields["interval"]["direction"].upper() + " receiver report observed")
                 loss = state["loss"]
                 for milestone in milestones:
@@ -1071,8 +1074,9 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
         if (output == path or path in output.parents) and not (nested_report or combined_allowed and path == combined_root):
             raise ValueError("output must be outside every input capture (automatic reports allow only its direct report/ child)")
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
-    report = Report(output, clock_step_ms, max_plot_points, max_plot_series, min_free_bytes)
+    report = None
     try:
+        report = Report(output, clock_step_ms, max_plot_points, max_plot_series, min_free_bytes)
         for ordinal, (role, path) in enumerate(roots, 1):
             report.ingest(path, role, f"{ordinal:03d}-{role}-{path.name}")
         segments = report.segment_clocks()
@@ -1124,11 +1128,23 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
         report.write_text("metadata.json", json.dumps(metadata, indent=2, ensure_ascii=True, allow_nan=False) + "\n")
         report.write_text("report.html", render_html(metadata, plots, "combined/" if _combined else ""))
     except Exception as error:
+        # This invocation created output exclusively. Leave the input captures
+        # and any previously published single-host reports untouched.
+        for name in ("events.csv", "events.jsonl", "recovery.csv", "clock_segments.csv",
+                     "omitted_families.csv", "metadata.json", "report.html"):
+            (output / name).unlink(missing_ok=True)
+        if report is not None:
+            for directory in report.decoded_dirs:
+                if directory.is_dir() and not directory.is_symlink() and directory.resolve().is_relative_to(output):
+                    for path in directory.iterdir():
+                        if path.is_file() and path.suffix in (".csv", ".json"):
+                            path.unlink()
         (output / "INCOMPLETE.json").write_text(packed({"status": "incomplete", "error": str(error)}) + "\n")
         raise
     finally:
-        report.close()
-    (output / "ordering.sqlite3").unlink()
+        if report is not None:
+            report.close()
+        (output / "ordering.sqlite3").unlink(missing_ok=True)
     return metadata
 
 
