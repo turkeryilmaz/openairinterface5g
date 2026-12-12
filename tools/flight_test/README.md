@@ -304,13 +304,16 @@ Report generation checks remaining space periodically and before writing the
 final HTML; this is a best-effort reserve, not an atomic filesystem quota. Missing packet/drop statistics are
 unavailable, never silently reported as zero.
 
-Core text is redacted and has a 64 MiB budget per attempt. Original source
+Core text is redacted and has a 64 MiB budget per session. Original source
 timestamps and host receipt timestamps are retained separately, together with
 container/image identity and start/end state. Collection does not read container
 environments or authentication configuration. Intermediate restarts can remain
 unobserved. Packet payloads are **not redacted**; packet directories are private
 (0700), and files are 0600. Inspect sensitivity before sharing packet files.
-Auxiliary logs and capture status are under each attempt's `auxiliary/` directory.
+The session's `auxiliary/` directory contains the core logs and packet files.
+The collectors keep running when the modem restarts, including the wait
+between attempts. Each quota and the packet capture duration cover the whole
+session. The final session `status.json` records the collectors' outcomes.
 Shutdown finalizes packet files before stopping the remaining owned processes.
 
 ## PRACH waveform preparation and experimental gNB detection
@@ -710,8 +713,9 @@ python3 tools/flight_test/timeline.py \
 ```
 
 Use the actual printed capture directories. `--gnb`, `--ue` and `--core` are
-repeatable; omit unavailable inputs. For integrated core capture, pass the
-selected attempt's `auxiliary/` directory as `--core`. The output directory must
+repeatable. The report finds integrated core logs automatically, including
+older captures with a separate `auxiliary/` directory in each attempt. Use
+`--core` for a separate core host. The output directory must
 be new, outside every input capture, with an existing parent. Inputs remain
 unchanged. The report reads core text/metadata, not packet payloads. With both
 roles selected, `--output GNB_CAPTURE/report` instead places the combined

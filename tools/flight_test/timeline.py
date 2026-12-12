@@ -1047,14 +1047,16 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
         raise ValueError("capture input is not a directory")
     if len({path for _, path in roots}) != len(roots):
         raise ValueError("duplicate capture input")
-    # Embedded auxiliaries belong to these local captures. Discover only the
-    # fixed auxiliary/ child of each attempt; never recurse into generated reports.
+    # Current captures keep core logs across restarts. Older sessions kept one
+    # auxiliary directory in each attempt.
     known = {path for _, path in roots}
     for role, root in list(roots):
         if role not in ("gnb", "ue"):
             continue
         attempts = root / "attempts"
-        runs = sorted((path for path in attempts.iterdir() if path.is_dir()), key=lambda path: path.name) if attempts.is_dir() else [root]
+        runs = [root]
+        if attempts.is_dir():
+            runs.extend(sorted(path for path in attempts.iterdir() if path.is_dir()))
         for run in runs:
             auxiliary = run / "auxiliary"
             if auxiliary.is_symlink() or not auxiliary.is_dir() or not any(auxiliary.glob("auxiliary-*.log")):

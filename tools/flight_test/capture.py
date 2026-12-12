@@ -1077,12 +1077,6 @@ def _local_report_worker(role: str, root: Path, min_free_bytes: int) -> None:
         from timeline import generate
 
         inputs = [(role, root)]
-        attempts = root / "attempts"
-        local_runs = sorted((p for p in attempts.iterdir() if p.is_dir()), key=lambda p: p.name) if attempts.is_dir() else [root]
-        for run in local_runs:
-            auxiliary = run / "auxiliary"
-            if auxiliary.is_dir() and any(auxiliary.glob("auxiliary-*.log")):
-                inputs.append(("core", auxiliary))
         generate(inputs, output, allow_nested_output=True, min_free_bytes=min_free_bytes)
         (output / "report.html").rename(html)
         status["status"] = "complete"
@@ -1247,6 +1241,22 @@ class HealthWorker(threading.Thread):
         }
 
 
+def _auxiliary_supervisor(args: argparse.Namespace, root: Path, session_id: str, health: CaptureHealth,
+                          storage: StorageReserve, events: BoundedRotatingWriter) -> AuxiliarySupervisor:
+    directory = root / "auxiliary"
+    private_directory(directory)
+    quota = ByteQuota(64 * MIB)
+
+    def writer_for(prefix: str) -> BoundedRotatingWriter:
+        writer = BoundedRotatingWriter(directory, prefix, quota, 4 * MIB, health)
+        writer.storage = storage
+        return writer
+
+    return AuxiliarySupervisor(args.auxiliary_settings, directory, args.run_id or session_id,
+                               events, writer_for, OutputSanitizer, private_directory,
+                               storage_allows_write=storage.allows_write)
+
+
 class FlightCapture:
     """Create one private run directory and supervise one child process group."""
 
@@ -1263,6 +1273,7 @@ class FlightCapture:
         recovery_enabled: bool = False,
         launch_observer: Optional[Callable[[int], None]] = None,
         session_summary: Optional[SessionSummary] = None,
+        session_auxiliary: Optional[AuxiliarySupervisor] = None,
     ) -> None:
         self.args = args
         self.command = command
@@ -1295,7 +1306,8 @@ class FlightCapture:
         self.radio_health = RadioHealthDiagnostics()
         self.radio_health_writer: Optional[BoundedRotatingWriter] = None
         self.traffic: Optional[TrafficSupervisor] = None
-        self.auxiliary: Optional[AuxiliarySupervisor] = None
+        self.auxiliary = session_auxiliary
+        self.owns_auxiliary = session_auxiliary is None
         self.traffic_writer: Optional[BoundedRotatingWriter] = None
         self.health_worker_closed = True
         self.collectors_closed = False
@@ -1377,24 +1389,11 @@ class FlightCapture:
             writer.storage = storage
         if traffic_writer is not None:
             traffic_writer.storage = storage
-        if self.args.auxiliary_settings is not None:
-            auxiliary_dir = run_dir / "auxiliary"
-            private_directory(auxiliary_dir)
-            auxiliary_quota = ByteQuota(64 * MIB)
-
-            def auxiliary_writer(prefix: str) -> BoundedRotatingWriter:
-                writer = BoundedRotatingWriter(auxiliary_dir, prefix, auxiliary_quota, 4 * MIB, self.health)
-                writer.storage = storage
-                return writer
-
-            self.auxiliary = AuxiliarySupervisor(
-                self.args.auxiliary_settings, auxiliary_dir, self.args.run_id or self.session_id,
-                host_writer, auxiliary_writer, OutputSanitizer, private_directory,
-                storage_allows_write=storage.allows_write,
-            )
+        if self.owns_auxiliary and self.args.auxiliary_settings is not None:
+            self.auxiliary = _auxiliary_supervisor(self.args, run_dir, self.session_id, self.health, storage, host_writer)
         old_handlers = self._install_signal_handlers() if self.stop_latch is None else None
         try:
-            if self.auxiliary is not None:
+            if self.owns_auxiliary and self.auxiliary is not None:
                 self.auxiliary.start()
             if self.traffic is not None:
                 try:
@@ -1432,7 +1431,7 @@ class FlightCapture:
         finally:
             if self.traffic is not None:
                 self.traffic.close()
-            if self.auxiliary is not None:
+            if self.owns_auxiliary and self.auxiliary is not None:
                 self.auxiliary.close()
             if old_handlers is not None:
                 self._restore_signal_handlers(old_handlers)
@@ -1704,8 +1703,8 @@ class FlightCapture:
                                       self._operator_stop_signal() is not None or self.recovery_stop_reason is not None)
 
                 if self.auxiliary is not None:
-                    self.auxiliary.tick(stopping=leader_returncode is not None or
-                                        self._operator_stop_signal() is not None or self.recovery_stop_reason is not None)
+                    worker_done = leader_returncode is not None or self._operator_stop_signal() is not None or self.recovery_stop_reason is not None
+                    self.auxiliary.tick(stopping=self.owns_auxiliary and worker_done)
 
                 if leader_returncode is not None:
                     if (
@@ -2116,7 +2115,7 @@ class FlightCapture:
         if self.console is not None:
             self.console.close()
             stdout_writer.console = None
-        if self.auxiliary is not None:
+        if self.owns_auxiliary and self.auxiliary is not None:
             self.auxiliary.close()
             if self.auxiliary.snapshot().get("cleanup_failed"):
                 self.health.unhealthy("auxiliary_owned_group_cleanup_failed")
@@ -2230,6 +2229,7 @@ class RecoverySession:
         self.health = CaptureHealth()
         self.session_dir: Optional[Path] = None
         self.journal: Optional[BoundedRotatingWriter] = None
+        self.auxiliary: Optional[AuxiliarySupervisor] = None
         self.attempt_count = 0
         self.dropped_attempt_records = 0
         self.recent_attempts: list[dict[str, Any]] = []
@@ -2271,6 +2271,7 @@ class RecoverySession:
             "group_fence_state": self.group_fence_state,
             "policy": self.policy.snapshot(),
             "journal": self.journal.snapshot() if self.journal is not None else None,
+            "auxiliary": self.auxiliary.snapshot() if self.auxiliary else {"enabled": False},
             "capture": self.health.snapshot(),
             "session_capture_integrity": self.summary.snapshot(time.monotonic_ns())["capture"],
         }
@@ -2395,7 +2396,7 @@ class RecoverySession:
             return initial
         assert capture.process is not None
         group = capture.process.pid
-        graceful_signal = self.latch.signal_number or signal.SIGINT
+        graceful_signal = signal.SIGTERM if self.latch.signal_number is not None else signal.SIGINT
         self._write(
             "recovery_group_fence",
             process_group=group,
@@ -2410,6 +2411,8 @@ class RecoverySession:
             return "ownership_unknown"
         deadline = time.monotonic_ns() + 10_000_000_000
         while time.monotonic_ns() < deadline:
+            if self.auxiliary is not None:
+                self.auxiliary.tick()
             state = self._owned_group_state(capture)
             if state == "already_absent":
                 return "fenced"
@@ -2491,6 +2494,8 @@ class RecoverySession:
         while time.monotonic_ns() < planned_launch_ns:
             if self.latch.signal_number is not None:
                 return False
+            if self.auxiliary is not None:
+                self.auxiliary.tick()
             time.sleep(0.1)
         return self.latch.signal_number is None
 
@@ -2500,6 +2505,11 @@ class RecoverySession:
         active_capture: Optional[FlightCapture] = None
         try:
             self._write("recovery_session_started", no_total_start_budget=True, policy_snapshot=self.policy.snapshot())
+            if self.args.auxiliary_settings is not None and self.latch.signal_number is None:
+                assert self.journal is not None and self.journal.storage is not None
+                self.auxiliary = _auxiliary_supervisor(self.args, session_dir, session_dir.name, self.health,
+                                                       self.journal.storage, self.journal)
+                self.auxiliary.start()
             self._write_status()
             planned_launch_ns = time.monotonic_ns()
             while True:
@@ -2547,6 +2557,7 @@ class RecoverySession:
                     recovery_enabled=True,
                     launch_observer=lambda pid, value=ordinal: self._worker_started(value, pid),
                     session_summary=self.summary,
+                    session_auxiliary=self.auxiliary,
                 )
                 active_capture.run()
                 self.collectors_closed = self.collectors_closed and active_capture.collectors_closed
@@ -2608,6 +2619,13 @@ class RecoverySession:
                     self.final_state = "cleanup_failed"
                     self.final_exit_code = 125
                     self._write("recovery_session_finished", reason=fence_state, exit_code=125)
+            if self.auxiliary is not None:
+                self.auxiliary.close()
+                if self.auxiliary.snapshot().get("cleanup_failed"):
+                    self.collectors_closed = False
+                    self.health.unhealthy("auxiliary_owned_group_cleanup_failed")
+                    self.final_state = "cleanup_failed"
+                    self.final_exit_code = 125
             if self.final_exit_code is None:
                 self.final_state = "session_error"
                 self.final_exit_code = 125
