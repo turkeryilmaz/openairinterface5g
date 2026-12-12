@@ -7,6 +7,7 @@
  */
 
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
+#include "executables/agc_options.h"
 #include "radio/COMMON/radio_gain_device.h"
 #include "common/utils/LOG/flight_recorder.h"
 
@@ -576,7 +577,8 @@ bool compute_nr_SSB_PL(const NR_UE_MAC_INST_t *mac, int16_t *pathloss)
 
   const int64_t reference_signal_power_dBm = mac->phy_config.config_req.ssb_config.ss_pbch_power;
   const int64_t pathloss_dB = reference_signal_power_dBm - (int64_t)rsrp_dBm;
-  if (pathloss_dB < 0 || pathloss_dB > INT16_MAX)
+  // Keep develop's signed estimate on uncalibrated links. Managed TX requires nonnegative pathloss.
+  if (pathloss_dB < INT16_MIN || pathloss_dB > INT16_MAX || (pathloss_dB < 0 && get_agc_options()->tx_actuation))
     return false;
 
   *pathloss = (int16_t)pathloss_dB;

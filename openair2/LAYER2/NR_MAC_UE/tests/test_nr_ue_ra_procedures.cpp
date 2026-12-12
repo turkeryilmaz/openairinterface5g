@@ -250,7 +250,11 @@ TEST(test_ssb_pathloss_context, unavailable_does_not_become_a_power_or_phr_value
   mac.mib_ssb = 0;
   mac.ssb_measurements[0].ssb_rsrp_dBm = -90;
   mac.phy_config.config_req.ssb_config.ss_pbch_power = -100;
+  EXPECT_TRUE(compute_nr_SSB_PL(&mac, &pathloss));
+  EXPECT_EQ(-10, pathloss);
+  test_agc_options.tx_actuation = true;
   EXPECT_FALSE(compute_nr_SSB_PL(&mac, &pathloss));
+  test_agc_options.tx_actuation = false;
 
   mac.ssb_measurements[0].ssb_rsrp_dBm = INT16_MIN;
   mac.phy_config.config_req.ssb_config.ss_pbch_power = INT16_MAX;
