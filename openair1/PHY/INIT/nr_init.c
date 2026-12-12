@@ -227,6 +227,9 @@ void phy_free_nr_gNB(PHY_VARS_gNB *gNB)
 
   PHY_MEASUREMENTS_gNB *meas = &gNB->measurements;
   free_and_zero(meas->n0_subband_power);
+  memset(meas->n0_measured, 0, sizeof(meas->n0_measured));
+  meas->pucch0_dc_measured = false;
+  meas->n0_ema_gain_generation_valid = false;
 
   free_ul_reference_signal_sequences();
   free_gnb_lowpapr_sequences();

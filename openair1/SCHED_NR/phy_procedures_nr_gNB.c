@@ -1637,7 +1637,7 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
         bool noise_current = gNB->measurements.n0_ema_gain_generation_valid
                              && gNB->measurements.n0_ema_gain_generation == gNB->rx_gain_context.generation;
         for (int rb = pdu->bwp_start + pdu->rb_start; noise_current && rb < pdu->bwp_start + pdu->rb_start + pdu->rb_size; ++rb)
-          noise_current = rb < 275 && gNB->measurements.n0_ema_gain_initialized[rb];
+          noise_current = rb < MAX_BWP_SIZE && gNB->measurements.n0_measured[rb];
         radio_gain_device_observe_rx(&gNB->rx_gain_context, reference_power, signal_detected && noise_current, false,
                                      RADIO_RX_SOURCE_GNB_PUSCH);
       }

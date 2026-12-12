@@ -93,13 +93,17 @@ static const int16_t idft12_im[12][12] = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 //************************************************************************//
 static bool pucch0_power_confidence(const PHY_VARS_gNB *gNB, const nfapi_nr_pucch_pdu_t *pdu, uint64_t signal_sum, double *snrx10)
 {
-  *snrx10 = -INFINITY;
+  *snrx10 = NAN;
   const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
   const fourDimArray_t *raw = gNB->measurements.n0_subband_power;
   const unsigned ports = pdu->param_v4.numSpatialStreamIndices;
-  if (!signal_sum || !raw || !ports || pdu->nr_of_symbols < 1 || pdu->nr_of_symbols > 2 || fp->N_RB_UL < 1
-      || fp->N_RB_UL > MAX_BWP_SIZE || raw->dim1 != fp->nb_antennas_rx || raw->dim2 != fp->N_RB_UL || raw->dim3 || raw->dim4
+  if (!raw || !ports || pdu->nr_of_symbols < 1 || pdu->nr_of_symbols > 2 || fp->N_RB_UL < 1 || fp->N_RB_UL > MAX_BWP_SIZE
+      || raw->dim1 != fp->nb_antennas_rx || raw->dim2 != fp->N_RB_UL || raw->dim3 || raw->dim4
       || gNB->common_vars.num_beams_period < 1)
+    return false;
+  if (gNB->rx_gain_context.present
+      && (!gNB->measurements.n0_ema_gain_generation_valid
+          || gNB->measurements.n0_ema_gain_generation != gNB->rx_gain_context.generation))
     return false;
   // Match the caller's selected rxdataF view; noise remains indexed by physical port.
   const unsigned first = get_first_ant_idx(gNB->enable_analog_das,
@@ -115,23 +119,24 @@ static bool pucch0_power_confidence(const PHY_VARS_gNB *gNB, const nfapi_nr_pucc
   for (int hop = 0; hop < hops; ++hop) {
     if (rb[hop] < 0 || rb[hop] >= raw->dim2)
       return false;
-    // An occupied RB may still contain noise from an earlier gain generation.
-    if (gNB->rx_gain_context.present
-        && (!gNB->measurements.n0_ema_gain_generation_valid
-            || gNB->measurements.n0_ema_gain_generation != gNB->rx_gain_context.generation
-            || !gNB->measurements.n0_ema_gain_initialized[rb[hop]]))
+    const bool dc = rb[hop] == fp->N_RB_UL / 2;
+    if (dc ? (!gNB->measurements.pucch0_dc_measured || first + ports > MAX_ANT) : !gNB->measurements.n0_measured[rb[hop]])
       return false;
     uint64_t hop_noise = 0;
     for (unsigned aa = 0; aa < ports; ++aa) {
-      const uint32_t power = noise[first + aa][rb[hop]];
-      if (!power)
-        return false;
-      hop_noise += power;
+      const unsigned port = first + aa;
+      const uint32_t power = dc ? gNB->measurements.pucch0_dc_noise[port] : noise[port][rb[hop]];
+      // A measured zero is below the resolution of the integer power estimate.
+      hop_noise += max(power, 1U);
     }
     if (hop_noise > max_noise)
       max_noise = hop_noise;
   }
   const uint64_t denominator = pdu->nr_of_symbols * max_noise;
+  if (!signal_sum) {
+    *snrx10 = -INFINITY;
+    return false;
+  }
   *snrx10 = 100.0 * log10((double)signal_sum / denominator);
   // 10 dB is exactly a power ratio of ten: keep its inclusive boundary exact.
   // At most 255 ports, 2 symbols and uint32 powers keep this product within uint64.
@@ -369,18 +374,12 @@ void nr_decode_pucch0(PHY_VARS_gNB *gNB,
   if (pucch_pdu->bit_len_harq > 0) {
     double snrx10;
     power_confidence = pucch0_power_confidence(gNB, pucch_pdu, signal_sum, &snrx10);
-    noise_available = isfinite(snrx10);
-    SNRtimes10 = noise_available ? lround(snrx10) : -640;
+    noise_available = !isnan(snrx10);
+    SNRtimes10 = isfinite(snrx10) ? lround(snrx10) : -640;
   }
-  int cqi;
-  if (!noise_available)
-    cqi = 0xff;
-  else if (SNRtimes10 < -640)
-    cqi = 0;
-  else if (SNRtimes10 > 635)
-    cqi = 255;
-  else
-    cqi = (640 + SNRtimes10) / 5;
+  // MAC skips HARQ power-control updates for CQI 0xff (measurement unavailable).
+  const int max_cqi = pucch_pdu->bit_len_harq > 0 ? 254 : 255;
+  const int cqi = noise_available ? min(max_cqi, max(0, (640 + SNRtimes10) / 5)) : 0xff;
 
   bool no_conf = false;
   if (nr_sequences > 1) {

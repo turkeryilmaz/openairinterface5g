@@ -367,8 +367,10 @@ typedef struct PHY_MEASUREMENTS_gNB_s {
   /// Generation owning the current I0 EMA; only the serial L1 RX thread updates it.
   uint64_t n0_ema_gain_generation;
   bool n0_ema_gain_generation_valid;
-  /// Per-PRB initialization state for the current gain generation.
-  bool n0_ema_gain_initialized[275];
+  /// A measured zero is different from an RB with no sample at this gain.
+  bool n0_measured[MAX_BWP_SIZE];
+  bool pucch0_dc_measured;
+  uint32_t pucch0_dc_noise[MAX_ANT];
   /// PRACH background noise level
   int prach_I0;
 } PHY_MEASUREMENTS_gNB;
