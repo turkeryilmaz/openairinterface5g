@@ -2820,7 +2820,6 @@ static void handle_service_accept(nr_ue_nas_t *nas, const byte_array_t *buffer)
 
 static void handle_service_reject(nr_ue_nas_t *nas, const byte_array_t *buffer)
 {
-  flight_nas_reject(nas, 0, 3, 0x42, false, 0, -1);
   abort_service_request(nas);
   /* If still 5GMM-IDLE (MO path stopped them for SR), restart idle TUN listeners */
   if (nas->fiveGMM_mode == FGS_IDLE)
@@ -2833,7 +2832,7 @@ static void handle_service_reject(nr_ue_nas_t *nas, const byte_array_t *buffer)
     const int decoded = decode_5gs_security_protected_header(&sp_header, pdu, end - pdu);
     if (decoded < 0) {
       LOG_E(NAS, "Service Reject: failed to decode security protected header\n");
-      return;
+      goto invalid;
     }
     pdu += decoded;
   }
@@ -2841,26 +2840,35 @@ static void handle_service_reject(nr_ue_nas_t *nas, const byte_array_t *buffer)
   const int decoded = decode_5gmm_msg_header(&mm_header, pdu, end - pdu);
   if (decoded < 0) {
     LOG_E(NAS, "Service Reject: failed to decode NAS message header\n");
-    return;
+    goto invalid;
   }
   pdu += decoded;
   const byte_array_t ba = {.buf = pdu, .len = end - pdu};
   fgs_service_reject_msg_t msg = {0};
   if (decode_fgs_service_reject(&msg, &ba) < 0) {
     LOG_E(NAS, "Service Reject: failed to decode NAS message body\n");
-    return;
+    free_fgs_service_reject(&msg);
+    goto invalid;
   }
+  // The recorder stores the raw timer octet, including the unit bits.
+  const int t3346 = msg.t3446 ? (msg.t3446->unit << 5) | msg.t3446->value : -1;
+  flight_nas_reject(nas, msg.cause, 3, 0x42, false, 0, t3346);
   // Extract timer t3448 in seconds (optional IE)
   nas->t3448 = process_gprs_timer(msg.t3448);
   // Extract timer t3446 in seconds (optional IE)
   nas->t3446 = process_gprs_timer(msg.t3446);
   LOG_E(NAS, "Received NAS Service Reject message with cause %s\n", print_info(msg.cause, fgmm_cause_s, sizeofArray(fgmm_cause_s)));
+  free_fgs_service_reject(&msg);
   /* Retrying the Service Request would loop forever, and re-registering is not supported:
    * terminate as after a Registration Reject. */
   LOG_E(NAS, "Service Reject: cannot connect, exiting\n");
   nas->fiveGMM_state = FGS_DEREGISTERED;
   nas->termination_procedure = true;
   send_nas_detach_req(nas, false);
+  return;
+
+invalid:
+  flight_nas_reject(nas, 0, 3, 0x42, false, 0, -1);
 }
 
 /** @brief Handle Registration Reject (8.2.7 / 5.5.1.2.5 of 3GPP TS 24.501)

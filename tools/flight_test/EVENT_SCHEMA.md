@@ -291,6 +291,9 @@ The session retains the last explicitly supplied T3502 across worker replacement
 omission does not replace it with the default. The initial default octet 0x42
 represents twelve minutes. A value does not encode
 a subscription identity. The journal decodes this word before policy decisions.
+For Service Reject the UE records the decoded cause and the raw T3346 octet
+when present. A decoding failure leaves the cause unknown (0). Both cases
+keep policy 3 because the UE does not implement a retry after Service Reject.
 
 RX NAS events before type extraction have type -1 and the security result;
 after successful validation/decryption a second event carries the type. TX
@@ -956,6 +959,9 @@ use the same low15 result bits as116; bit15 is the gNB's transmitted NDI.
 Coding packs TBS bits in0..23, raw FAPI
 target-code-rate in24..39 and DMRS mask in40..53. Feedback coordinates are the
 scheduled PUCCH occasion, not proof that feedback arrived. Codeword0 is recorded.
+When PUCCH is scheduled, events 118 and 125 use the feedback frame and slot,
+RNTI and HARQ process for sampling. Retransmissions and unsuccessful feedback
+can also be retained independently. Use the complete HARQ counters for BLER.
 
 The shared geometry word in116/118 packs RB start0..8, RB count9..17,
 BWP start18..26, BWP size27..35, start symbol36..39, symbol count40..43,

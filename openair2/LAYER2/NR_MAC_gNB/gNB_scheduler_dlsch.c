@@ -57,7 +57,9 @@ static void flight_gnb_pdsch_grant(int pci,
   if (!flight_recorder_enabled())
     return;
   const int64_t frame_slot = (int64_t)frame * 1000 + slot;
-  const uint64_t key = (uint64_t)frame_slot ^ ((uint64_t)rnti << 32) ^ ((uint64_t)harq_pid << 48);
+  const int64_t feedback = pucch ? (int64_t)pucch->frame * 1000 + pucch->ul_slot : INT64_MIN;
+  // Use the same slot as flight_gnb_pucch_harq() so the recorder can retain both ends of a grant.
+  const uint64_t key = (uint64_t)(pucch ? feedback : frame_slot) ^ ((uint64_t)rnti << 32) ^ ((uint64_t)harq_pid << 48);
   if (!flight_recorder_sample(FLIGHT_SAMPLE_GNB_PDSCH, key, round > 0))
     return;
   const int64_t identity = pci >= 0 && pci <= UINT16_MAX ? (uint64_t)rnti | ((uint64_t)pci << 16) : INT64_MIN;
@@ -69,7 +71,6 @@ static void flight_gnb_pdsch_grant(int pci,
   const int64_t coding = tbs_bits <= 0xffffffU && pdu->dlDmrsSymbPos <= 0x3fff
                              ? tbs_bits | ((uint64_t)pdu->targetCodeRate[0] << 24) | ((uint64_t)pdu->dlDmrsSymbPos << 40)
                              : INT64_MIN;
-  const int64_t feedback = pucch ? (int64_t)pucch->frame * 1000 + pucch->ul_slot : INT64_MIN;
   flight_recorder_emit(FLIGHT_EVENT_GNB_PDSCH_GRANT, identity, frame_slot, state, coding, flight_gnb_pdsch_geometry(pdu), feedback);
   const int64_t sequences = pdu->SCID <= 1 && pdu->refPoint <= 1
                                 ? (uint64_t)pdu->dataScramblingId | ((uint64_t)pdu->dlDmrsScramblingId << 16)
