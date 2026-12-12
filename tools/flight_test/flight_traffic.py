@@ -479,7 +479,6 @@ class TrafficSupervisor:
             if address != self.address:
                 self._event("traffic_address_changed", previous=self.address, current=address)
                 self.address = address
-                self.next_launch = now
                 self._stop("tunnel_address_changed", now)
             if address is None:
                 self._gap("tunnel_address_unavailable")
@@ -503,7 +502,7 @@ class TrafficSupervisor:
                 self._line(name, bytes(buffer), partial=True)
         success = (returncode == 0 and self.stop_reason == "segment_finished" and not self.killed
                    and not self.cleanup_failed)
-        expected_stop = (self.stop_reason == "main_worker_stopping" and not self.killed
+        expected_stop = (self.stop_reason in ("main_worker_stopping", "tunnel_address_changed") and not self.killed
                          and not self.cleanup_failed)
         outcome = "completed" if success else "stopped" if expected_stop else "failed"
         self.completed_segments += int(success)
@@ -516,7 +515,7 @@ class TrafficSupervisor:
         self._human(f"generation ended: {outcome}; reason={self.stop_reason}; exit={returncode}")
         self.process = None
         self.buffers.clear()
-        self.next_launch = now if success else now + self.settings.retry_seconds
+        self.next_launch = now if success or expected_stop else now + self.settings.retry_seconds
         if outcome == "failed" and self.bearer_ready and now < self.retry_wakeup_until:
             self.next_launch = max(now, self.started + 1.0)
             self.retry_wakeup_until = 0.0

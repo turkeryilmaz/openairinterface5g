@@ -103,9 +103,10 @@ SENSITIVE_MARKERS = tuple(
         "ki=",
         "sqn",
         "autn",
-        " rand",
     )
 )
+RAND_FIELD = re.compile(rb"(?<![a-z0-9])rand(?!om\b)")
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 SENSITIVE_ARG_RE = re.compile(
     r"(subscriber|imsi|supi|suci|auth|private.?key|password|token|secret|"
     r"(?:^|[._-])key(?:$|[=._-])|(^|[_-])k_(nas|amf|gnb|nh)|\[sim\]|\bopc?\b|\bki\b)",
@@ -145,12 +146,23 @@ def private_fd(fd: int, mode: int) -> None:
 
 
 def private_directory(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
-    path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+    try:
+        path.mkdir(mode=0o700, parents=parents)
+    except FileExistsError:
+        if not exist_ok:
+            raise
+        _check_directory(path, created=False)
+    else:
+        _check_directory(path, created=True)
+
+
+def _check_directory(path: Path, *, created: bool) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         if os.fstat(fd).st_uid not in (os.geteuid(), capture_owner()[0]):
             raise CaptureError("capture directory belongs to another account")
-        private_fd(fd, 0o700)
+        if created:
+            private_fd(fd, 0o700)
     finally:
         os.close(fd)
 
@@ -187,7 +199,7 @@ class StopLatch:
 
     def install(self) -> dict[int, Any]:
         previous: dict[int, Any] = {}
-        for signum in (signal.SIGTERM, signal.SIGINT):
+        for signum in STOP_SIGNALS:
             previous[signum] = signal.getsignal(signum)
             signal.signal(signum, self._on_signal)
         return previous
@@ -463,7 +475,7 @@ class SecretRedactor:
     @classmethod
     def _is_sensitive(cls, line: bytes) -> bool:
         lower = cls._normalized(line).lower()
-        return any(marker in lower for marker in SENSITIVE_MARKERS)
+        return any(marker in lower for marker in SENSITIVE_MARKERS) or RAND_FIELD.search(lower) is not None
 
     @classmethod
     def _is_independent_module_diagnostic(cls, line: bytes) -> bool:
@@ -1404,6 +1416,19 @@ class FlightCapture:
                 host_writer,
                 recovery_writer,
             )
+        except BaseException:
+            # The worker runs in a separate session. Closing the log pipes
+            # alone does not stop it if the collector fails.
+            if self.stop_latch is None and self.process is not None and self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                    self.process.wait(timeout=self.args.stop_timeout)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=5)
+                except ProcessLookupError:
+                    self.process.poll()
+            raise
         finally:
             if self.traffic is not None:
                 self.traffic.close()
@@ -1431,7 +1456,7 @@ class FlightCapture:
         private_directory(root, parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         run_dir = Path(tempfile.mkdtemp(prefix=f"{self.args.role}-{stamp}-{os.getpid()}-", dir=root))
-        private_directory(run_dir, exist_ok=True)
+        _check_directory(run_dir, created=True)
         return run_dir
 
     def _child_cwd(self, run_dir: Path) -> tuple[Path, str]:
@@ -1613,9 +1638,8 @@ class FlightCapture:
                 None,
             )
             return return_code
-        native.child.close()
-
         self.process = process
+        native.child.close()
         self.process_start_ticks = self._process_start_ticks(process.pid)
         for observer in self.summary_observers:
             observer.worker_started()
@@ -1957,7 +1981,7 @@ class FlightCapture:
 
     def _install_signal_handlers(self) -> dict[int, Any]:
         previous: dict[int, Any] = {}
-        for signum in (signal.SIGTERM, signal.SIGINT):
+        for signum in STOP_SIGNALS:
             previous[signum] = signal.getsignal(signum)
             signal.signal(signum, self._on_stop_signal)
         return previous
@@ -1988,7 +2012,7 @@ class FlightCapture:
         # gNB installs its SIGINT cleanup handler before all radio state exists.
         # SIGTERM safely terminates early startup and uses coordinated ITTI
         # shutdown once available. Keep the original operator signal latched.
-        delivered = signal.SIGTERM if requested == signal.SIGINT else requested
+        delivered = signal.SIGTERM
         try:
             # The child created this process group. It can remain after its leader
             # exits, so do not use process.poll() to gate an owned-group signal.
@@ -2257,7 +2281,7 @@ class RecoverySession:
         private_directory(root, parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         self.session_dir = Path(tempfile.mkdtemp(prefix=f"{self.args.role}-session-{stamp}-{os.getpid()}-", dir=root))
-        private_directory(self.session_dir, exist_ok=True)
+        _check_directory(self.session_dir, created=True)
         attempts_dir = self.session_dir / "attempts"
         private_directory(attempts_dir)
         journal_limit = self.args.host_budget if self.args.host_budget else min(self.args.chunk_bytes, 4 * MIB)

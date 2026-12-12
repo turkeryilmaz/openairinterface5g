@@ -60,7 +60,8 @@ overwriting previous files. [Capture options](README.md#automatic-packet-capture
 `--flight-recovery-stall` defaults to 10 seconds: it bounds a lack of progress
 in local radio processing, not a weak-signal interval. `--flight-recovery-attempt`
 defaults to 120 seconds: it bounds acquiring/restoring protocol context after
-synchronization or context loss. These are different from a lost-packet timer.
+synchronization or context loss. It stops during cell search and starts again
+when the UE synchronizes. Packet loss alone does not start either timer.
 [Recovery conditions](README.md#automatic-ue-recovery).
 
 Output defaults to `cmake_targets/log/FlightTests/YYYY-MM-DD`; the terminal

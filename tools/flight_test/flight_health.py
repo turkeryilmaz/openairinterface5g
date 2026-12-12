@@ -774,6 +774,29 @@ class SystemHealthCollector:
         }
         return self.chrony
 
+    @staticmethod
+    def _gpsd_record(connection: socket.socket) -> Optional[dict[str, Any]]:
+        # gpsd sends a VERSION banner first. A fix may arrive later,
+        # and a single JSON record can span several socket reads.
+        deadline = time.monotonic() + 1.0
+        payload = b""
+        capacity = 8192
+        while capacity and (remaining := deadline - time.monotonic()) > 0:
+            connection.settimeout(remaining)
+            chunk = connection.recv(capacity)
+            if not chunk:
+                break
+            capacity -= len(chunk)
+            *lines, payload = (payload + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    message = json.loads(line.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(message, dict) and message.get("class") in ("TPV", "SKY"):
+                    return message
+        return None
+
     def _gpsd(self) -> dict[str, Any]:
         if self.gpsd is None:
             return {"status": "unconfigured"}
@@ -783,7 +806,8 @@ class SystemHealthCollector:
             with socket.create_connection((host, port), timeout=1.0) as connection:
                 connection.settimeout(1.0)
                 connection.sendall(b'?WATCH={"enable":true,"json":true};\n')
-                payload = connection.recv(8192)
+                message = self._gpsd_record(connection)
+                receipt = clock_sample()
         except (OSError, ValueError) as exc:
             return {
                 "status": "unavailable",
@@ -791,21 +815,14 @@ class SystemHealthCollector:
                 "receipt_utc_wall_ns": receipt["utc_wall_ns"],
                 "receipt_monotonic_ns": receipt["monotonic_ns"],
             }
-        for line in payload.splitlines():
-            try:
-                message = json.loads(line.decode("utf-8", "replace"))
-            except json.JSONDecodeError:
-                continue
-            message_class = message.get("class")
-            if message_class not in ("TPV", "SKY"):
-                continue
+        if message is not None:
             return {
                 "status": "available",
-                "class": message_class,
+                "class": message["class"],
                 "gnss_utc": message.get("time"),
                 "fix_mode": message.get("mode"),
                 "accuracy": {
-                    key: message.get(key)
+                    key: message[key]
                     for key in ("ept", "epx", "epy", "epv", "eps", "epd", "hdop", "vdop", "pdop")
                     if key in message
                 },

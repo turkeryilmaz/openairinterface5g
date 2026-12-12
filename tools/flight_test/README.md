@@ -406,8 +406,9 @@ The stall threshold concerns local RX/DL/TX processing that stops progressing,
 with fresh monitor evidence and the confirmation step above. It is not a
 link-loss timeout or an iperf3 timeout. The attempt threshold starts after a cell
 is found, or after established protocol context is lost, and waits for PDU
-acceptance or the accepted session's DRB context to return. It imposes no initial
-cell-search deadline and is not a timer on an idle, established connection.
+acceptance or the accepted session's DRB context to return. When the UE goes
+back to searching for a cell, the timer stops. The next successful synchronization
+starts a fresh attempt. An idle, established connection has no such deadline.
 
 At attempt expiry, repeated policy ticks over the same sample cannot confirm a
 failure. A later fresh source observation, received at least one second after
@@ -453,7 +454,9 @@ worker exit, or an explicitly requested radio-failure restart, after **two fresh
 from different slots, stale/reordered snapshots, startup failures, and clean unclassified exits do not
 qualify. The same capped 5/15/30/60-second process backoff and ten-second owned-group fencing apply. Ctrl+C
 and SIGTERM stop the whole session and never relaunch it. A gNB startup or replacement attempt that exits
-before this qualification stops conservatively.
+before this qualification stops conservatively. After 60 seconds of uninterrupted
+radio progress on one device without a local TX fault, the next retry again waits
+five seconds.
 
 Each worker also records private monitor-socket `radio_health` schema-v1 datagrams in `radio_health.*.log`
 JSON Lines. The stream retains accepted raw snapshots and per-device intervals, including source/collector

@@ -143,6 +143,7 @@ class RecoveryPolicy:
         self.attempt_expiry_check: Optional[tuple[int, int]] = None
         self.rx_samples: Optional[int] = None
         self.search_attempts = 0
+        self.searching = False
         self.sync_successes = 0
         self.pdu_accepts = 0
         self.pdu_active = False
@@ -164,6 +165,7 @@ class RecoveryPolicy:
         self.radio_health_source_ns: dict[int, int] = {}
         self.radio_previous: dict[int, dict[str, Any]] = {}
         self.radio_tx_faults: dict[int, dict[str, Any]] = {}
+        self.gnb_progress_since: dict[int, int] = {}
 
     def _observe_tx_health(self, snapshot: dict[str, Any], now_ns: int) -> list[dict[str, Any]]:
         """Qualify sustained local TX faults, never infer delivery from send().
@@ -225,6 +227,14 @@ class RecoveryPolicy:
                         "queue_enqueues_delta": enqueued, "queue_dequeues_delta": dequeued}
 
         old_fault = self.radio_tx_faults.get(device_id)
+        if self.role == "gnb" and self.failures:
+            if not fresh or reason or not radio_sample_progress_increased(previous["values"], snapshot):
+                self.gnb_progress_since.pop(device_id, None)
+            else:
+                since = self.gnb_progress_since.setdefault(device_id, previous["mono_ns"])
+                if snapshot["mono_ns"] - since >= 60 * NANOSECOND:
+                    self.failures = 0
+                    return [{"event": "stable_radio_progress", "device_id": device_id, "process_backoff_reset": True}]
         if reason is None:
             self.radio_tx_faults.pop(device_id, None)
             if old_fault is not None:
@@ -302,9 +312,16 @@ class RecoveryPolicy:
                 if previous is None or previous[0] != v[field]:
                     self.completions[field] = (v[field], now_ns)
                     self.worker_suspected_ns.pop(field, None)
-        self.search_attempts = v.get("search_attempts", self.search_attempts)
+        searches = v.get("search_attempts", self.search_attempts)
+        new_search = searches > self.search_attempts
+        self.search_attempts = searches
         sync = v.get("sync_successes", self.sync_successes)
+        if new_search:
+            self.searching = True
+            self.cell_attempt_ns = None
+            self.attempt_expiry_check = None
         if sync > self.sync_successes and self.cell_attempt_ns is None:
+            self.searching = False
             self.cell_attempt_ns = now_ns
             changes.append({"event": "cell_acquired", "count": sync})
         self.sync_successes = sync
@@ -325,9 +342,11 @@ class RecoveryPolicy:
         if not previous_context and self.context_available and not self.pdu_active:
             changes.append({"event": "drb_context_restored", "application_delivery_verified": False})
         if previous_context and not self.context_available:
-            self.cell_attempt_ns = now_ns
+            if not self.searching:
+                self.cell_attempt_ns = now_ns
             changes.append({"event": "pdu_path_lost"})
         if self.context_available:
+            self.searching = False
             self.cell_attempt_ns = None
             self.attempt_expiry_check = None
         self.rrc_hold_ns = v.get("rrc_hold_until_ns", 0)
