@@ -659,12 +659,13 @@ static int nr_ue_process_dci_ul_01(NR_UE_MAC_INST_t *mac,
     return -1;
 
   if (dci->ulsch_indicator == 0) {
-    // in case of CSI on PUSCH and no ULSCH we need to use reportSlotOffset in trigger state
     if (csi_K2 <= 0) {
       LOG_E(MAC, "Invalid CSI K2 value %ld\n", csi_K2);
       return -1;
     }
-    tda_info.k2 = csi_K2;
+    // PHY always encodes UL-SCH on PUSCH. A missing payload would reuse data from the previous grant.
+    LOG_D(NR_MAC_DCI, "Skipping unsupported CSI-only PUSCH requested at %d.%d\n", frame, slot);
+    return 0;
   }
 
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, mac->current_UL_BWP->scs);

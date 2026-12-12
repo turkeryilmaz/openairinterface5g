@@ -596,7 +596,8 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
 
   } else if (dci) {
     pusch_config_pdu->subcarrier_spacing = scs;
-    pusch_config_pdu->ulsch_indicator = dci->ulsch_indicator;
+    // DCI 0_0 always schedules UL-SCH. Only 0_1 has an explicit indicator.
+    pusch_config_pdu->ulsch_indicator = dci_format == NR_UL_DCI_FORMAT_0_0 || dci->ulsch_indicator;
     if (dci->csi_request.nbits > 0 && dci->csi_request.val > 0) {
       AssertFatal(csi_report, "CSI report needs to be present in case of CSI request\n");
       fill_pusch_uci_struct(pusch_Config, csi_report, pusch_config_pdu);
@@ -740,12 +741,13 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
     /* NDI */
     const int pid = dci->harq_pid.val;
     harq = mac->ul_harq_info[pid];
-    update_ul_harq = dci_format == NR_UL_DCI_FORMAT_0_0 || dci->ulsch_indicator;
+    update_ul_harq = pusch_config_pdu->ulsch_indicator;
     pusch_config_pdu->pusch_data.new_data_indicator = false;
     if (dci->ndi != harq.last_ndi) {
-      pusch_config_pdu->pusch_data.new_data_indicator = true;
+      pusch_config_pdu->pusch_data.new_data_indicator = update_ul_harq;
       // if new data reset harq structure
       memset(&harq, 0, sizeof(harq));
+      harq.payload_pending = update_ul_harq && rnti_type == TYPE_C_RNTI_;
     } else
       harq.round++;
     harq.last_ndi = dci->ndi;
@@ -3073,8 +3075,11 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
             T_INT(ulcfg_pdu->pusch_config_pdu.pusch_data.harq_process_id),
             T_BUFFER(ulsch_input_buffer, TBS_bytes));
         } else {
-          if (ulcfg_pdu->pusch_config_pdu.pusch_data.new_data_indicator
-              && (mac->state == UE_CONNECTED || (ra->ra_state == nrRA_WAIT_RAR && ra->cfra))) {
+          // A skipped slot can leave PHY with the previous block even when the next grant repeats the NDI.
+          NR_UE_UL_HARQ_INFO_t *harq = &mac->ul_harq_info[pdu->pusch_data.harq_process_id];
+          if (pdu->ulsch_indicator && pdu->rnti == mac->crnti && harq->payload_pending)
+            pdu->pusch_data.new_data_indicator = true;
+          if (pdu->pusch_data.new_data_indicator && (mac->state == UE_CONNECTED || (ra->ra_state == nrRA_WAIT_RAR && ra->cfra))) {
             if (!nr_timer_is_active(&mac->time_alignment_timer) && mac->state == UE_CONNECTED
                 && !get_softmodem_params()->phy_test) {
               // UL data arrival during RRC_CONNECTED when UL synchronisation status is "non-synchronised"
@@ -3107,6 +3112,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
               tx_power = requested_tx_power;
             }
             if (nr_ue_get_sdu(mac, frame_tx, slot_tx, ulsch_input_buffer, TBS_bytes, tx_power, P_CMAX, &BSRsent)) {
+              harq->payload_pending = false;
               pdu->tx_request_body.fapiTxPdu = ulsch_input_buffer;
               pdu->tx_request_body.pdu_length = TBS_bytes;
               number_of_pdus++;
@@ -3116,8 +3122,12 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
                 T_INT(slot_tx),
                 T_INT(ulcfg_pdu->pusch_config_pdu.pusch_data.harq_process_id),
                 T_BUFFER(ulsch_input_buffer, TBS_bytes));
-            } else
+            } else {
               LOG_E(MAC, "nr_ue_get_sdu() failed\n");
+              ulcfg_pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
+              ulcfg_pdu++;
+              continue;
+            }
             // start or restart dataInactivityTimer  if any MAC entity transmits a MAC SDU for DTCH logical channel,
             // or DCCH logical channel
             if (mac->data_inactivity_timer)

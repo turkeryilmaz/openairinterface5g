@@ -1007,6 +1007,12 @@ scheduling without changing power-control adjustment state; elapsed protocol
 timers continue. A later valid measurement permits scheduling again. This is
 measurement availability, not an RF-fault restart or a guarantee of freshness.
 
+When the UE skips an uplink grant before building its data block, the next
+grant for that block still needs a payload. Once MAC supplies it, subsequent
+retransmissions reuse the same data. The UE supports channel state information
+(CSI) alongside uplink data. It skips a CSI-only PUSCH requested by DCI 0_1
+because the current PHY always encodes a data block on that channel.
+
 The first dedicated PUCCH support covers one PCell relation using the active
 SSB, one matching P0 and pathloss-reference entry, and adjustment state i0.
 Multiple relations, another reference signal, another serving cell or two

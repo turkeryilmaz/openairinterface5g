@@ -427,6 +427,7 @@ typedef struct {
   uint32_t TBS;
   int last_ndi;
   int round;
+  bool payload_pending; // MAC accepted a new UL grant but has not built its transport block yet.
 } NR_UE_UL_HARQ_INFO_t;
 
 typedef struct {
