@@ -2,11 +2,10 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
-#include "flight_options.h"
-#include "agc_options.h"
-
 #define _GNU_SOURCE             /* See feature_test_macros(7) */
 
+#include "flight_options.h"
+#include "agc_options.h"
 #include "common/config/config_userapi.h"
 #include "common/utils/load_module_shlib.h"
 #ifdef SMBV

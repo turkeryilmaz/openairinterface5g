@@ -2,11 +2,12 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#define _GNU_SOURCE /* See feature_test_macros(7) */
+
 #include "flight_options.h"
 #include "agc_options.h"
 #include "radio/COMMON/radio_gain_device.h"
 
-#define _GNU_SOURCE             /* See feature_test_macros(7) */
 #include <sched.h>
 #include <stdbool.h>
 #include <signal.h>

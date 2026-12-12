@@ -235,13 +235,12 @@ configmodule_interface_t *load_configmodule(int argc,
     if (strlen(argv[i]) < 2)
     	continue;
 
-    if ( argv[i][1] == 'O' && i < (argc -1)) {
+    if (strcmp(argv[i], "-O") == 0 && i < argc - 1) {
       cfgparam = argv[i+1];
       OoptIdx=i;
     }
 
-    char *OWopt = strstr(argv[i], "OW");
-    if (OWopt == argv[i] + 2) {
+    if (strcmp(argv[i], "--OW") == 0) {
       OWoptIdx = i;
     }
     if ( strstr(argv[i], "help_config") != NULL  ) {

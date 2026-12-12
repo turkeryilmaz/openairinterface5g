@@ -70,7 +70,9 @@ from the selected bound. Group15 admits115 and62 together; ring overflow can
 still lose one member and is reported separately. Intermediate omitted raw
 requests and per-slot control rows are unavailable, not inferred unchanged.
 
-Additional schema-v1 metadata records describe recorder behavior:
+The recorder writes a health record and clock reference every second.
+It writes per-ring and sampling counters when they change and once more
+at orderly shutdown. These counters are cumulative.
 
 - `sampling_config`: `detail_mode`, `selection_period`, `warmup_opportunities`,
   `groups` and `key_mix_version`. Written once in the first file.

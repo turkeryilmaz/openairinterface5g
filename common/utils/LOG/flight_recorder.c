@@ -815,14 +815,27 @@ static uint64_t dropped_full_total(void)
   return total;
 }
 
-static bool writer_emit_ring_health(int64_t snapshot_ns)
+static bool writer_emit_ring_health(bool final)
 {
+  /* Only the recorder writer accesses these cumulative snapshots. */
+  static struct {
+    bool emitted;
+    uint64_t high_water, full, reserved, capacity;
+  } last[FLIGHT_RECORDER_MAX_THREAD_RINGS];
   const uint64_t assigned = atomic_load_explicit(&g_next_ring, memory_order_relaxed);
   const unsigned int rings = assigned > FLIGHT_RECORDER_MAX_THREAD_RINGS ? FLIGHT_RECORDER_MAX_THREAD_RINGS : assigned;
   for (unsigned int ring_id = 0; ring_id < rings; ++ring_id) {
     const flight_ring_t *ring = &g_rings[ring_id];
+    const uint64_t high_water = atomic_load_explicit(&ring->occupancy_high_water, memory_order_relaxed);
+    const uint64_t full = atomic_load_explicit(&ring->dropped_full, memory_order_relaxed);
+    const uint64_t reserved_drops = atomic_load_explicit(&ring->dropped_reserved, memory_order_relaxed);
+    const uint64_t capacity_drops = atomic_load_explicit(&ring->dropped_capacity, memory_order_relaxed);
+    if (!final && last[ring_id].emitted && high_water == last[ring_id].high_water && full == last[ring_id].full
+        && reserved_drops == last[ring_id].reserved && capacity_drops == last[ring_id].capacity)
+      continue;
     char line[FLIGHT_RECORDER_LINE_BYTES];
     size_t length;
+    int64_t snapshot_ns;
     time_to_ns(CLOCK_MONOTONIC, &snapshot_ns);
     if (!format_line(line,
                      sizeof(line),
@@ -835,16 +848,21 @@ static bool writer_emit_ring_health(int64_t snapshot_ns)
                      snapshot_ns,
                      ring_id,
                      FLIGHT_RECORDER_RING_RECORDS,
-                     atomic_load_explicit(&ring->occupancy_high_water, memory_order_relaxed),
-                     atomic_load_explicit(&ring->dropped_full, memory_order_relaxed),
-                     atomic_load_explicit(&ring->dropped_reserved, memory_order_relaxed),
-                     atomic_load_explicit(&ring->dropped_capacity, memory_order_relaxed))) {
+                     high_water,
+                     full,
+                     reserved_drops,
+                     capacity_drops)) {
       recorder_fail("ring health formatting failed", 0);
       return false;
     }
     if (!writer_ensure_space(length) || !writer_write_raw(line, length))
       return false;
 
+    last[ring_id].emitted = true;
+    last[ring_id].high_water = high_water;
+    last[ring_id].full = full;
+    last[ring_id].reserved = reserved_drops;
+    last[ring_id].capacity = capacity_drops;
     for (unsigned int event_bin = 0; event_bin <= FLIGHT_RECORDER_EVENT_BINS; ++event_bin) {
       const uint64_t reserved = atomic_load_explicit(&ring->event_loss[event_bin].reserved, memory_order_relaxed);
       const uint64_t capacity = atomic_load_explicit(&ring->event_loss[event_bin].capacity, memory_order_relaxed);
@@ -913,8 +931,9 @@ static bool writer_emit_writer_health(void)
   return writer_ensure_space(length) && writer_write_raw(line, length) && writer_flush_batch();
 }
 
-static bool writer_emit_sampling_health(void)
+static bool writer_emit_sampling_health(bool final)
 {
+  static uint64_t last[FLIGHT_RECORDER_MAX_THREAD_RINGS][FLIGHT_RECORDER_SAMPLE_GROUPS];
   const uint64_t assigned = atomic_load_explicit(&g_next_ring, memory_order_relaxed);
   const unsigned int rings = assigned > FLIGHT_RECORDER_MAX_THREAD_RINGS ? FLIGHT_RECORDER_MAX_THREAD_RINGS : assigned;
   for (unsigned int ring_id = 0; ring_id < rings; ++ring_id) {
@@ -925,8 +944,9 @@ static bool writer_emit_sampling_health(void)
       /* Derive the live evaluated count from published decisions, avoiding a
        * torn three-counter identity. At quiescence all three counters agree. */
       const uint64_t evaluated = retained + reduced;
-      if (evaluated == 0)
+      if (evaluated == 0 || (!final && evaluated == last[ring_id][group]))
         continue;
+      last[ring_id][group] = evaluated;
       int64_t snapshot_ns;
       time_to_ns(CLOCK_MONOTONIC, &snapshot_ns);
       char line[FLIGHT_RECORDER_LINE_BYTES];
@@ -957,7 +977,7 @@ static bool writer_emit_sampling_health(void)
   return true;
 }
 
-static bool writer_emit_health(void)
+static bool writer_emit_health(bool final)
 {
   char line[FLIGHT_RECORDER_LINE_BYTES];
   size_t length;
@@ -978,9 +998,7 @@ static bool writer_emit_health(void)
 
   if (!writer_ensure_space(length))
     return false;
-  int64_t snapshot_ns;
-  time_to_ns(CLOCK_MONOTONIC, &snapshot_ns);
-  return writer_write_raw(line, length) && writer_emit_ring_health(snapshot_ns) && writer_emit_sampling_health()
+  return writer_write_raw(line, length) && writer_emit_ring_health(final) && writer_emit_sampling_health(final)
          && writer_emit_writer_health();
 }
 
@@ -1118,7 +1136,7 @@ static void *writer_main(void *unused)
   while (atomic_load_explicit(&g_state, memory_order_seq_cst) == recorder_running) {
     int64_t now_ns;
     if (time_to_ns(CLOCK_MONOTONIC, &now_ns) && now_ns - last_clock_ns >= INT64_C(1000000000)) {
-      if (!writer_has_space() || !writer_emit_clock_correlation(true) || !writer_emit_health())
+      if (!writer_has_space() || !writer_emit_clock_correlation(true) || !writer_emit_health(false))
         break;
       last_clock_ns = now_ns;
     }
@@ -1159,7 +1177,7 @@ static void *writer_main(void *unused)
       }
     }
     if (atomic_load_explicit(&g_state, memory_order_seq_cst) == recorder_stopping && writer_flush_async_due(0, true)
-        && writer_emit_health())
+        && writer_emit_health(true))
       writer_write_footer();
   }
 
