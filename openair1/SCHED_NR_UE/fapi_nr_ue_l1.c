@@ -319,11 +319,12 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
       } break;
 
       case FAPI_NR_UL_CONFIG_TYPE_PRACH: {
-        phy->prach_vars[0]->prach_pdu = pdu->prach_config_pdu;
-        AssertFatal(nr_ue_select_prach_waveform(phy, 0, ul_config->slot, AMP),
-                    "Scheduled PRACH does not match its prepared lookup table\n");
-        phy->prach_vars[0]->active = true;
-        phy->prach_vars[0]->tx_request_pending = true;
+        NR_UE_PRACH *prach = phy->prach_vars[0];
+        prach->prach_pdu = pdu->prach_config_pdu;
+        prach->active = nr_ue_select_prach_waveform(phy, 0, ul_config->slot, AMP);
+        prach->tx_request_pending = prach->active && !phy->fd_ifdevice;
+        if (!prach->active)
+          LOG_W(PHY, "%d.%d Skipping PRACH because the requested waveform is unavailable\n", ul_config->frame, ul_config->slot);
         pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // not handle it any more
       } break;
 

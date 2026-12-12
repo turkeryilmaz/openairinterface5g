@@ -468,13 +468,10 @@ int32_t nr_ue_prepare_prach_waveform(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int fra
   place_prach(prach_output, prach->waveform, dftlen, ncp, pdu->prach_format);
   prach->waveform_start = prach_start;
   prach->tx_waveform_length = sample_count;
-  if (radio_gain_device_tx_selected()) {
-    if (sample_count > UINT32_MAX)
-      radio_gain_device_reject_tx(frame, slot, 1, RADIO_TX_REJECT_SPAN);
-    else if (!radio_gain_device_apply_tx(prach_output, sample_count, pdu->prach_tx_power, frame, slot, 1)) {
-      radio_gain_device_reject_tx(frame, slot, 1, RADIO_TX_REJECT_PROFILE);
-      return -1;
-    }
+  if (radio_gain_device_tx_selected()
+      && !radio_gain_device_apply_tx(prach_output, sample_count, pdu->prach_tx_power, frame, slot, FLIGHT_UE_TX_CHANNEL_PRACH)) {
+    radio_gain_device_reject_tx(frame, slot, FLIGHT_UE_TX_CHANNEL_PRACH, RADIO_TX_REJECT_PROFILE);
+    return -1;
   }
   if (flight_recorder_enabled()) {
     flight_recorder_emit(FLIGHT_EVENT_UE_PRACH_SPAN,

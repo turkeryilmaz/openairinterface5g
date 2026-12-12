@@ -834,30 +834,24 @@ void nr_ue_rrc_measurements(PHY_VARS_NR_UE *ue,
   }
 
   ue->measurements.n0_power_tot_dB = dB_fixed(ue->measurements.n0_power_tot);
-  if (!proc->rx_gain_context.present) {
-    // average the noise here, at each SSB where it is measured: averaged on PDSCH receptions only, it stayed stale for
-    // the SSB SINR of a UE without DL data
-    if (ue->measurements.n0_power_avg == 0)
-      ue->measurements.n0_power_avg = ue->measurements.n0_power_tot;
-    else
-      ue->measurements.n0_power_avg = (int)((K1_N0 * ue->measurements.n0_power_avg + K2_N0 * ue->measurements.n0_power_tot + 512) >> 10);
-    ue->measurements.n0_power_avg_dB = dB_fixed(ue->measurements.n0_power_avg);
+  // Update the noise estimate on every SSB, even when the UE receives no PDSCH.
+  const uint64_t generation = proc->rx_gain_context.generation;
+  if (proc->rx_gain_context.present && !gain_valid) {
+    nr_ue_noise_snapshot_publish(&ue->measurements, generation, ue->measurements.n0_power_tot, false);
   } else {
-    const uint64_t generation = proc->rx_gain_context.generation;
-
-    if (gain_valid) {
-      nr_ue_noise_snapshot_t previous_snapshot = {0};
-      const bool have_previous_average = nr_ue_noise_snapshot_load(&ue->measurements, &previous_snapshot) && previous_snapshot.valid
-                                         && previous_snapshot.generation == generation;
-      const unsigned int n0_power_avg =
-          have_previous_average ? (unsigned int)((K1 * previous_snapshot.n0_power_avg + K2 * ue->measurements.n0_power_tot) >> 10)
-                                : ue->measurements.n0_power_tot;
-      ue->measurements.n0_power_avg = n0_power_avg;
-      ue->measurements.n0_power_avg_dB = dB_fixed(n0_power_avg);
-      nr_ue_noise_snapshot_publish(&ue->measurements, generation, n0_power_avg, true);
-    } else {
-      nr_ue_noise_snapshot_publish(&ue->measurements, generation, ue->measurements.n0_power_tot, false);
+    unsigned int previous = ue->measurements.n0_power_avg;
+    if (proc->rx_gain_context.present) {
+      nr_ue_noise_snapshot_t snapshot = {0};
+      previous = nr_ue_noise_snapshot_load(&ue->measurements, &snapshot) && snapshot.valid && snapshot.generation == generation
+                     ? snapshot.n0_power_avg
+                     : 0;
     }
+    const unsigned int noise = ue->measurements.n0_power_tot;
+    const unsigned int average = previous ? (K1_N0 * previous + K2_N0 * noise + 512) >> 10 : noise;
+    ue->measurements.n0_power_avg = average;
+    ue->measurements.n0_power_avg_dB = dB_fixed(average);
+    if (proc->rx_gain_context.present)
+      nr_ue_noise_snapshot_publish(&ue->measurements, generation, average, true);
   }
 
 #ifdef DEBUG_MEAS_RRC

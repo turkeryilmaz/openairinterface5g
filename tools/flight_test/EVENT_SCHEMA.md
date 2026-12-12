@@ -1026,9 +1026,16 @@ timestamps, source sequence and recorder-loss accounting.
 
 | ID | Name | a | b | c | d | e | f |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 126 | UE_TA_AGGREGATE_APPLIED | UE | frame*1000+slot | signed internal command (net adjustment +31) | samples before | samples after | samples per millisecond |
+| 126 | UE_TA_AGGREGATE_APPLIED | UE | preparation frame*1000+slot | signed internal command (net adjustment +31) | samples before | samples after | samples per millisecond |
 | 127 | GNB_UL_MAC_REJECT | RNTI | frame*1000+slot | HARQ PID or -1 if unavailable | PDU bytes | 1 for Msg3/MsgA, 0 otherwise | reserved zero |
 | 128 | PDCP_RX_STATE | PDCP UE ID | bearer/role identity | last received SN | RX_DELIV COUNT | RX_NEXT COUNT | cumulative discarded PDUs |
+
+Events 112 and 126 record when the UE updates its timing advance. In the
+time-domain UE the recorded slot normally precedes the affected uplink slot
+by one slot for RAR and two for ordinary commands. A large adjustment can
+take several sample blocks. These events alone cannot give the time of the
+first adjusted sample on the radio. The split UE reports the slot it sends
+to Low-PHY.
 
 Event128 identity bits0/1 are is_gNB/is_SRB; bits16..47 are bearer ID. Other bits
 are zero. PDCP UE ID is not necessarily a radio RNTI. Last SN can describe the

@@ -257,6 +257,7 @@ static void UE_synch(void *arg) {
     else {
       // rerun with new cell parameters and frequency-offset
       if (nrue_ru_set_freq(UE, ul_carrier, dl_carrier, freq_offset) != 0) {
+        flight_recorder_emit(FLIGHT_EVENT_UE_SYNC, UE->Mod_id, 0, 0, 0, 0, 0);
         LOG_W(PHY, "Synchronization retune failed or was deferred; synchronization remains pending\n");
         return;
       }
@@ -508,7 +509,8 @@ static bool update_tx_timing(nr_rxtx_thread_data_t *rxtxD)
 
   const int stream_adjustment = ue->tx_stream_timing_adjustment;
   proc->tx_mac_stream_adjustment = stream_adjustment;
-  DevAssert(!__builtin_sub_overflow(proc->timestamp_tx, (int64_t)stream_adjustment, &proc->timestamp_tx));
+  const bool overflow = __builtin_sub_overflow(proc->timestamp_tx, (int64_t)stream_adjustment, &proc->timestamp_tx);
+  DevAssert(!overflow);
   const int requested_ta = ue->sl_mode == 2 ? 0 : ue->timing_advance;
   const int64_t write_size = (int64_t)rxtxD->writeBlockSize - ((int64_t)requested_ta - stream_adjustment);
   if (write_size < 0) {
