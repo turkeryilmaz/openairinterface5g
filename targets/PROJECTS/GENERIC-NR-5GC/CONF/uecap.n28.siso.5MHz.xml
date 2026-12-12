@@ -358,12 +358,10 @@
                 <supportedModulationOrderDL><qam256/></supportedModulationOrderDL>
             </FeatureSetDownlinkPerCC>
             <FeatureSetDownlinkPerCC>
-                <supportedSubcarrierSpacingDL><kHz30/></supportedSubcarrierSpacingDL>
+                <supportedSubcarrierSpacingDL><kHz15/></supportedSubcarrierSpacingDL>
                 <supportedBandwidthDL>
-                    <fr1><mhz100/></fr1>
+                    <fr1><mhz5/></fr1>
                 </supportedBandwidthDL>
-                <channelBW-90mhz><supported/></channelBW-90mhz>
-                <maxNumberMIMO-LayersPDSCH><fourLayers/></maxNumberMIMO-LayersPDSCH>
                 <supportedModulationOrderDL><qam256/></supportedModulationOrderDL>
             </FeatureSetDownlinkPerCC>
             <FeatureSetDownlinkPerCC>
@@ -644,11 +642,10 @@
                 <supportedModulationOrderUL><qam256/></supportedModulationOrderUL>
             </FeatureSetUplinkPerCC>
             <FeatureSetUplinkPerCC>
-                <supportedSubcarrierSpacingUL><kHz30/></supportedSubcarrierSpacingUL>
+                <supportedSubcarrierSpacingUL><kHz15/></supportedSubcarrierSpacingUL>
                 <supportedBandwidthUL>
-                    <fr1><mhz100/></fr1>
+                    <fr1><mhz5/></fr1>
                 </supportedBandwidthUL>
-                <channelBW-90mhz><supported/></channelBW-90mhz>
                 <mimo-CB-PUSCH>
                     <maxNumberMIMO-LayersCB-PUSCH><oneLayer/></maxNumberMIMO-LayersCB-PUSCH>
                     <maxNumberSRS-ResourcePerSet>1</maxNumberSRS-ResourcePerSet>
