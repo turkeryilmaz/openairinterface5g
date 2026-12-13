@@ -25,6 +25,11 @@ canvas{display:block;width:100%;height:310px;border:1px solid #e2e8f0;box-sizing
 .metric-glossary dt{font-weight:600;color:#234f70}.metric-glossary dd{margin:0}
 .row-help{padding:0 10px;border-bottom:1px solid #dce4eb}.row-help p{font-size:13px;margin-top:0}
 .bulk-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0}.bulk-controls span{font-size:13px;color:#52677a}
+#pairing{background:#e8f3f5;border:1px solid #b1cfd6;border-radius:8px;padding:12px 16px}
+#pairing.drag{outline:2px dashed #146caa}#pairing p{margin:4px 0}
+#pairing button{background:#145672;color:white;border-color:#145672;font-weight:600}
+#pairing button:disabled{opacity:.6}#pair-error{color:#932b18}
+#pairing .bulk-controls{margin:6px 0}#pair-error:empty{display:none}
 .full-label{display:block;overflow-wrap:anywhere;font-size:11px;color:#52677a;margin-top:3px}
 .config-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin:0}
 .config-grid div{background:#f1f6fa;padding:12px;border-radius:6px;min-width:0;overflow-wrap:anywhere}
@@ -42,16 +47,31 @@ td:first-child{min-width:100px;font-weight:600}
 <h1>Flight Timeline</h1>
 <p>Recorded radio, recovery, traffic and core observations. Elapsed time is the default; each host advances using its monotonic clock,
 with initial alignment based on unverified host UTC. Missing observations remain unavailable.</p>
-<p>Full Selected Records: <a href="${export_prefix}events.csv">CSV</a>, <a href="${export_prefix}events.jsonl">JSONL</a>.
+<section id="pairing" hidden aria-label="Combine flight reports">
+<strong id="pair-title"></strong>
+<div class="bulk-controls">
+<input id="ue-file" type="file" accept=".html,text/html" hidden>
+<button id="import-ue" type="button">Import nrUE Report</button>
+<button id="save-pair" type="button" hidden>Save Combined Report</button>
+<span id="pair-hint">Or drop nrUEreport.html here. Both files stay on this computer.</span>
+</div>
+<p id="pair-status" role="status"></p><p id="pair-error" role="alert"></p>
+</section>
+<p id="exports">Full Selected Records: <a href="${export_prefix}events.csv">CSV</a>, <a href="${export_prefix}events.jsonl">JSONL</a>.
 <a href="${export_prefix}recovery.csv">Observed Recovery Durations</a>. <a href="${export_prefix}clock_segments.csv">Clock Segments</a>.
 <a href="${export_prefix}metadata.json">Report Metadata</a>.</p>
-<p>$clock_warning $core_offset</p>
+<p id="clock-warning" $clock_hidden>Detected clock steps. A computer clock changed during recording.
+To preserve monotonic continuity, elapsed time keeps the first UTC reference for each clock.
+Select Show UTC to see the recorded changes.</p>
+<p id="clock-missing" hidden>Some records have no link between UTC and the local clock.
+These points cannot appear on the elapsed time axis.</p>
+<p id="core-offset">$core_offset</p>
 <details class="reading"><summary>How to Read the Timings and Sampled Data</summary>
 <ul>$scopes</ul><p>Graphs use bounded display data. MCS includes every observation up to its separately declared limit; other curves can use uniform selection.
 Rare events and peaks can be omitted. Recording Details lists displayed, available and nonzero counts and the selection policy.
-$omitted recorded curves were omitted by the series limit. $omitted_families distinct families have no displayed source curve;
+<span id="omissions">$omitted recorded curves were omitted by the series limit. $omitted_families distinct families have no displayed source curve;
 <a href="${export_prefix}omitted_families.csv">Omitted Families</a> identifies every such family and its available counts.
-Full exports retain every selected source row and derived MAC interval.</p>
+Full exports retain every selected source row and derived MAC interval.</span></p>
 <p>Connection and Radio Events appears first. Recovery and Automatic Gain-Control Actions is the final plot,
 with yellow row titles identifying gain-control activity.
 Policy observations, proposals, admitted requests and backend results have distinct labels; a request alone does not confirm actuation.
@@ -72,11 +92,11 @@ Neither proves the physical antenna-element or cable count. FDD means Frequency 
 TDD means Time Division Duplex, using a time pattern. TDD slot/symbol counts are shown only when saved.</p>
 <p>HARQ means Hybrid Automatic Repeat Request. Attempt limits include the first transmission. Round 0 is the initial attempt;
 round 1 is the first retry. Use the recorded limit, which can vary by direction and capture.</p>
-</details><details><summary>Configuration Sources and Recorded Variants</summary><pre>$configurations</pre></details></section>
+</details><details><summary>Configuration Sources and Recorded Variants</summary><pre>$configurations</pre><pre id="ue-config"></pre></details></section>
 <section class="config-box"><h2>Watchdog and Restart Times</h2>
 <p>Shutdown measures how long the old modem took to exit after the watchdog asked it to stop.
 Stop to Start ends when the supervisor launches the next modem. Radio synchronization and reconnection come later.</p>
-$restarts
+<div id="restarts"></div>
 <details><summary>How to Read the Restart Times</summary>
 <p>Watchdog starts at the last observed progress, the start of the connection attempt or the first sign of a radio fault.
 It includes confirmation time and ends when the supervisor sends SIGINT. It is separate from Stop to Start.</p>
@@ -117,7 +137,8 @@ the report does not infer when a scenario replay began. A duration changes the d
 <button id="apply-scenario" type="button">Apply Scenario Range</button>
 <p id="scenario-status" role="status">Zero uses the recording start. The actual scenario launch time has not been supplied.</p></details>
 <div id="plots"></div>
-<details class="reading"><summary>Report Metadata, Clock Policy and Coverage</summary><pre>$facts</pre></details>
+<details class="reading"><summary id="metadata-title">Report Metadata, Clock Policy and Coverage</summary><pre>$facts</pre><pre id="ue-info"></pre></details>
 <script id="data" type="application/json">$data</script>
 <script id="display-meta" type="application/json">$display</script>
+<script id="pair-meta" type="application/json">$pairing</script>
 <script>$script</script></body></html>

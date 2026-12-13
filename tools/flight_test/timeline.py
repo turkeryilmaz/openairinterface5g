@@ -994,15 +994,19 @@ class Report:
 
     def display_metadata(self, core_clock_ahead_ms: float = 0, core_capture: str | None = None) -> dict:
         anchors = {}
-        domains = self.db.execute("SELECT domain,MIN(mono),capture FROM events WHERE mono IS NOT NULL GROUP BY domain")
-        for domain, minimum, capture in domains:
+        ends = []
+        domains = self.db.execute("SELECT domain,MIN(mono),MAX(mono),capture FROM events WHERE mono IS NOT NULL GROUP BY domain")
+        for domain, minimum, maximum, capture in domains:
             row = self.db.execute("SELECT mono,utc FROM events WHERE domain=? AND mono IS NOT NULL AND utc IS NOT NULL "
                                   "ORDER BY mono,id LIMIT 1", (domain,)).fetchone()
             correction = core_clock_ahead_ms if capture == core_capture else 0
             anchors[domain] = {"utc_ms": (row[1] - row[0] + minimum) / 1e6 - correction if row else None}
+            if row:
+                ends.append(anchors[domain]["utc_ms"] + (maximum - minimum) / 1e6)
         utc = self.db.execute("SELECT MIN(utc) FROM events WHERE utc IS NOT NULL").fetchone()[0]
         mapped = [value["utc_ms"] for value in anchors.values() if value["utc_ms"] is not None]
         return {"domain_anchors": anchors, "recording_start_utc_ms": min(mapped) if mapped else utc / 1e6 if utc is not None else None,
+                "recording_end_utc_ms": max(ends, default=None),
                 "scenario_start_utc_ms": None, "scenario_duration_seconds": None, "core_clock_ahead_ms": core_clock_ahead_ms,
                 "corrected_core_capture": core_capture,
                 "time_alignment": "Monotonic within each domain; initial cross-domain offsets use unverified host UTC.",
@@ -1020,7 +1024,7 @@ class Report:
 
 
 
-def configuration_cards(metadata: dict) -> str:
+def configuration_cards(metadata: dict) -> dict[str, str]:
     configurations = [row["recorded_configuration"] for row in metadata.get("inputs", []) if "recorded_configuration" in row]
 
     def frequency(value: Any) -> str:
@@ -1058,7 +1062,7 @@ def configuration_cards(metadata: dict) -> str:
               "UL Point A Frequency", "gNB Antenna Ports", "Active gNB RF Channels", "Active UE RF Channels",
               "Duplex Timing", "HARQ Attempt Limit"]
     variants = [display(row["values"]) for row in configurations]
-    cards = []
+    cards = {}
     for index, label in enumerate(labels):
         values = sorted({row[index] for row in variants if row[index] != "Unavailable"})
         # A UE capture without the gNB's config is absence, not a conflicting value.
@@ -1071,15 +1075,12 @@ def configuration_cards(metadata: dict) -> str:
                 for part in value.split(" / ") if "Unavailable" not in part)
             for other in values)]
         value = "Unavailable" if not values else " / ".join(values) if len(values) <= 3 else "Varies Across Captures (See Sources)"
-        cards.append("<div><dt>" + html.escape(label) + "</dt><dd>" + html.escape(value) + "</dd></div>")
-    return "".join(cards)
+        cards[label] = value
+    return cards
 
 
-def restart_table(timings: dict) -> str:
+def restart_table(timings: dict) -> dict:
     rows = timings.get("rows", [])
-    warning = ("<p>Some recovery records are missing. The table may omit restarts.</p>" if timings.get("incomplete") else "")
-    if not rows:
-        return warning + "<p>No completed restart recorded in the supplied session logs.</p>"
     columns = (("watch_s", "Watchdog"), ("shutdown_s", "Shutdown"), ("cleanup_s", "Cleanup"),
                ("retry_wait_s", "Retry Wait"), ("launch_s", "Launch"), ("stop_to_start_s", "Stop to Start"),
                ("exit_to_start_s", "Exit to Start"), ("group_kill_s", "SIGKILL After Stop"),
@@ -1090,22 +1091,17 @@ def restart_table(timings: dict) -> str:
                "persistent_local_tx_schedule_errors": "Repeated transmit timing errors",
                "persistent_local_tx_no_progress": "Radio transmission stalled",
                "cell_present_attempt_expired": "Connection attempt timed out"}
-    header = "".join(f"<th>{label}</th>" for _, label in columns)
     body = []
     for row in rows:
-        cells = "".join("<td>—</td>" if row[key] is None else f"<td>{row[key]:.3f}</td>" for key, _ in columns)
+        cells = ["-" if row[key] is None else f"{row[key]:.3f}" for key, _ in columns]
         role = "gNB" if row["role"] == "gnb" else "nrUE"
         attempt = row["attempt"]
         raw = str(row["reason"])
         reason = reasons.get(raw, raw.replace("_", " "))
-        timer = row.get("retry_timer") or "—"
-        body.append(f'<tr><td title="{html.escape(row["capture"], quote=True)}">{role} {row["capture"][:3]}'
-                    f' · {attempt} → {attempt+1}</td><td title="{html.escape(raw, quote=True)}">{html.escape(reason)}</td>'
-                    f'<td>{html.escape(str(timer))}</td>{cells}</tr>')
-    return (f'{warning}<p>Showing {len(rows)} of {timings["count"]} recorded restarts. All times are in seconds.</p>'
-            '<div class="table-scroll"><table><thead><tr><th>Capture · Attempts</th><th>Reason</th>'
-            f'<th>Retry Timer</th>{header}</tr></thead>'
-            f'<tbody>{"".join(body)}</tbody></table></div>')
+        body.append([f'{role} {row["capture"][:3]} · {attempt} → {attempt+1}', reason, str(row.get("retry_timer") or "-"), *cells])
+    return {"columns": ["Capture · Attempts", "Reason", "Retry Timer", *[label for _, label in columns]],
+            "rows": body, "titles": [[row["capture"], str(row["reason"])] for row in rows],
+            "count": timings.get("count", 0), "incomplete": bool(timings.get("incomplete"))}
 
 
 def render_html(metadata: dict, plots: list, export_prefix: str = "") -> str:
@@ -1118,19 +1114,30 @@ def render_html(metadata: dict, plots: list, export_prefix: str = "") -> str:
     scopes = "".join("<li>" + html.escape(item) + "</li>" for item in SCOPES)
     configurations = [{key: row.get(key) for key in ("capture", "attempt", "role", "recorded_configuration")}
                       for row in metadata.get("inputs", []) if "recorded_configuration" in row]
+    radios = [row for row in metadata.get("inputs", []) if row["role"] in ("gnb", "ue")]
+    captures = {row["capture"] for row in radios}
+    labels = {row.get("experiment_id") for row in radios if row.get("experiment_id")}
+    # Keep the pairing data independent of the markup and the full capture directories.
+    pairing = {"version": 1, "role": radios[0]["role"] if len(captures) == 1 and len(labels) <= 1 else None,
+               "run": next(iter(labels), None), "cards": configuration_cards(metadata),
+               "restarts": restart_table(metadata.get("restart_timings", {})),
+               "omitted": metadata.get("plot_series_omitted", 0),
+               "omitted_families": metadata.get("plot_families_omitted_count", 0)}
+    if pairing["role"] == "ue":
+        pairing.update(configurations=configurations, warnings=metadata.get("warnings", {}))
     ahead = metadata.get("display", {}).get("core_clock_ahead_ms", 0)
     return template.substitute(data=safe_json(plots), display=safe_json(metadata.get("display", {})),
-                               restarts=restart_table(metadata.get("restart_timings", {})),
+                               pairing=safe_json(pairing),
                                core_offset=(f"Elapsed time subtracts {ahead} ms from the core clock. "
                                             "Show UTC and the exports retain the original timestamps." if ahead else ""),
-                               script=javascript, scopes=scopes, cards=configuration_cards(metadata),
+                               script=javascript, scopes=scopes,
+                               cards="".join(f"<div><dt>{html.escape(label)}</dt><dd>{html.escape(value)}</dd></div>"
+                                             for label, value in pairing["cards"].items()),
                                configurations=html.escape(json.dumps(configurations, indent=2, ensure_ascii=True)),
                                facts=html.escape(json.dumps(metadata, indent=2, ensure_ascii=True)),
                                export_prefix=html.escape(export_prefix, quote=True),
                                omitted_families=metadata.get("plot_families_omitted_count", 0),
-                               clock_warning=("Detected clock steps. Elapsed time retains each domain's first UTC/monotonic pair "
-                                   "to preserve monotonic continuity; later cross-domain alignment remains unverified. "
-                                   "Show UTC displays recorded wall-clock changes." if metadata.get("display", {}).get("clock_step_domains") else ""),
+                               clock_hidden="" if metadata.get("display", {}).get("clock_step_domains") else "hidden",
                                omitted=metadata.get("plot_series_omitted", 0))
 
 

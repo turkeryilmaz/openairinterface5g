@@ -1,21 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-CSSL-1.0
 'use strict';
-const series = JSON.parse(document.getElementById('data').textContent);
-const display = JSON.parse(document.getElementById('display-meta').textContent);
+const byId = id => document.getElementById(id);
+const readData = id => JSON.parse(byId(id).textContent);
+let series, display, domainAnchors, orderedGroups;
 const root = document.getElementById('plots');
-const sourceNames = new Map();
-const roleCounts = new Map();
-for (const s of series) {
-  const parts = s.identity || s.label.split(' / ');
-  const [capture, role, host, metric, ...entity] = parts;
-  if (!sourceNames.has(capture)) {
-    const n = (roleCounts.get(role) || 0) + 1;
-    roleCounts.set(role, n);
-    sourceNames.set(capture, {role, n});
-  }
-  s.identity = {capture, role, host, metric, entity: entity.join(' / ')};
-  for (const point of s.points) point.context = JSON.parse(point[3]);
-}
 const names = {
   'GNB_PRACH_DECISION_LINK': 'PRACH detection record',
   'GNB_PRACH_WINDOW': 'PRACH search window',
@@ -51,18 +39,8 @@ const names = {
   'sync_successes (receipt)': 'Synchronization successes (observed)'
 };
 const palette = ['#146caa','#bd3d30','#21825b','#7756ac','#b16b0c','#168393','#ac4177','#5f6b35'];
-for (const s of series) {
-  const id = s.identity;
-  const source = sourceNames.get(id.capture);
-  const role = id.role === 'gnb' ? 'gNB' : id.role === 'ue' ? 'UE' : id.role;
-  const prefix = role + (roleCounts.get(id.role) > 1 ? ' ' + source.n : '');
-  const metric = names[id.metric] || id.metric.replace(/^(UE|gNB) /, '');
-  s.shortLabel = prefix + ' · ' + titleCase(metric) + (id.entity ? ' · ' + id.entity : '');
-  s.visible = true;
-}
-let basis = 0, limits = null, originUtc = display.recording_start_utc_ms;
+let basis = 0, limits = null, originUtc;
 let scenarioDuration = null, explicitOrigin = false;
-const domainAnchors = new Map(Object.entries(display.domain_anchors));
 function timeAt(point) {
   if (basis === 1) return point[1];
   if (point[0] === null) return null;
@@ -83,14 +61,36 @@ function displayGroup(s) {
       s.identity.metric === 'Operator stop forwarding result')) return 'control actions';
   return s.unit;
 }
-const groups = new Map();
-for (const s of series) {
-  const group = displayGroup(s);
-  if (!groups.has(group)) groups.set(group, []);
-  groups.get(group).push(s);
+function preparePlots() {
+  series = readData('data');
+  display = readData('display-meta');
+  domainAnchors = new Map(Object.entries(display.domain_anchors));
+  originUtc = display.recording_start_utc_ms;
+  const sourceNames = new Map(), roleCounts = new Map(), groups = new Map();
+  for (const s of series) {
+    const [capture, role, host, metric, ...entity] = s.identity || s.label.split(' / ');
+    if (!sourceNames.has(capture)) {
+      const n = (roleCounts.get(role) || 0) + 1;
+      roleCounts.set(role, n);
+      sourceNames.set(capture, n);
+    }
+    s.identity = {capture, role, host, metric, entity: entity.join(' / ')};
+    for (const point of s.points) point.context = JSON.parse(point[3]);
+  }
+  for (const s of series) {
+    const id = s.identity;
+    const role = id.role === 'gnb' ? 'gNB' : id.role === 'ue' ? 'UE' : id.role;
+    const prefix = role + (roleCounts.get(id.role) > 1 ? ' ' + sourceNames.get(id.capture) : '');
+    const metric = Object.hasOwn(names, id.metric) ? names[id.metric] : id.metric.replace(/^(UE|gNB) /, '');
+    s.shortLabel = prefix + ' · ' + titleCase(metric) + (id.entity ? ' · ' + id.entity : '');
+    s.visible = true;
+    const group = displayGroup(s);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(s);
+  }
+  const order = group => group === 'event code' ? -1 : group === 'control actions' ? 1 : 0;
+  orderedGroups = [...groups].sort(([a], [b]) => order(a) - order(b));
 }
-const groupOrder = group => group === 'event code' ? -1 : group === 'control actions' ? 1 : 0;
-const orderedGroups = [...groups].sort(([a], [b]) => groupOrder(a) - groupOrder(b));
 const titles = {
   'event code': 'Connection and radio events',
   'control actions': 'Recovery and Automatic Gain-Control Actions',
@@ -499,8 +499,208 @@ document.getElementById('apply-scenario').onclick=()=>{
 };
 let resizeTimer;
 window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(draw,150);});
-if(originUtc===null) {
-  document.getElementById('show-utc').disabled=true;
-  document.getElementById('scenario-status').textContent='A clock mapping to UTC is unavailable. Unmapped records remain in the full export; the report does not invent a recording start.';
+// The two files can use the same local names for different captures and time origins.
+// Read only the three JSON blocks produced by timeline.py. Never load the selected page.
+function importedBlock(text, id) {
+  const marker = '<script id="' + id + '" type="application/json">';
+  const start = text.indexOf(marker);
+  const end = text.indexOf('</scr' + 'ipt>', start + marker.length);
+  if (start < 0 || end < 0) throw Error('Choose an nrUE report generated with the new flight tools.');
+  return JSON.parse(text.slice(start + marker.length, end));
 }
-reset();
+
+function check(condition, message = 'Incomplete or incompatible nrUE report. The gNB report is unchanged.') {
+  if (!condition) throw Error(message);
+}
+
+function combine(text) {
+  const local = readData('pair-meta'), peer = importedBlock(text, 'pair-meta');
+  check(local.role === 'gnb' && peer?.version === local.version && peer.role === 'ue',
+        'Select the original nrUEreport.html from this experiment.');
+  check(!local.run || !peer.run || local.run === peer.run,
+        'Run ID mismatch. The gNB recorded ' + local.run + ' and the nrUE recorded ' + peer.run + '.');
+  const times = importedBlock(text, 'display-meta'), rows = importedBlock(text, 'data');
+  const merged = readData('display-meta');
+  const validTime = t => Number.isFinite(t) && Math.abs(t) < 8.64e15;
+  for (const source of [merged, times]) {
+    check(validTime(source.recording_start_utc_ms) && validTime(source.recording_end_utc_ms) &&
+          source.recording_start_utc_ms <= source.recording_end_utc_ms,
+          'A recording has no usable clock reference. Check the original session logs.');
+  }
+  check(Math.max(merged.recording_start_utc_ms, times.recording_start_utc_ms) <=
+        Math.min(merged.recording_end_utc_ms, times.recording_end_utc_ms),
+        'The recordings do not overlap in UTC. Check the run and both computer clocks.');
+  check(Array.isArray(rows) && rows.some(s => s?.identity?.[1] === 'ue' && s.points?.length),
+        'The selected file contains no plotted nrUE observations.');
+  check(peer.cards && Object.keys(local.cards).every(key => typeof peer.cards[key] === 'string') &&
+        Array.isArray(peer.configurations) && Number.isSafeInteger(peer.restarts?.count) &&
+        JSON.stringify(peer.restarts.columns) === JSON.stringify(local.restarts.columns) &&
+        Array.isArray(peer.restarts.rows) && peer.restarts.rows.every(row => Array.isArray(row) &&
+          row.length === local.restarts.columns.length && row.every(cell => typeof cell === 'string')));
+  check(Array.isArray(times.clock_step_domains) && Array.isArray(times.clock_mapping_unavailable_domains));
+  for (const [domain, anchor] of Object.entries(times.domain_anchors)) {
+    check((anchor.utc_ms === null || validTime(anchor.utc_ms)) && !Object.hasOwn(merged.domain_anchors, 'ue:' + domain));
+    merged.domain_anchors['ue:' + domain] = anchor;
+  }
+  for (const s of rows) {
+    check(Array.isArray(s.identity) && s.identity.length === 5 && s.identity.every(v => typeof v === 'string') &&
+          ['ue', 'core'].includes(s.identity[1]) && typeof s.unit === 'string' && Object.hasOwn(titles, s.unit) && Array.isArray(s.points) &&
+          s.points.length === s.plotted_points && typeof s.sampling === 'string' && typeof s.label === 'string');
+    // Both local reports can call their packet collector "002-core-auxiliary".
+    s.identity[0] = 'ue:' + s.identity[0];
+    for (const p of s.points) {
+      check(Array.isArray(p) && (p[0] === null || (Number.isFinite(p[0]) && p[0] >= 0 && p[0] < 8.64e12)) &&
+            (p[1] === null || validTime(p[1])) && Number.isFinite(p[2]) && typeof p[3] === 'string' && typeof p[4] === 'string');
+      const context = JSON.parse(p[3]);
+      check(Array.isArray(context) && typeof context[0] === 'string');
+      context[0] = 'ue:' + context[0];
+      if (p[0] !== null) check(Object.hasOwn(merged.domain_anchors, context[0]));
+      p[3] = JSON.stringify(context);
+    }
+  }
+  for (const key of ['clock_step_domains', 'clock_mapping_unavailable_domains']) {
+    merged[key].push(...times[key].map(domain => 'ue:' + domain));
+  }
+  // The anchors already include any correction applied to explicitly supplied core logs.
+  if (times.core_clock_ahead_ms) {
+    check(Number.isFinite(times.core_clock_ahead_ms) && typeof times.corrected_core_capture === 'string');
+    merged.nrue_core = {core_clock_ahead_ms: times.core_clock_ahead_ms, corrected_core_capture: 'ue:' + times.corrected_core_capture};
+  }
+  local.ue_start_delta_ms = times.recording_start_utc_ms - merged.recording_start_utc_ms;
+  merged.recording_start_utc_ms = Math.min(merged.recording_start_utc_ms, times.recording_start_utc_ms);
+  merged.recording_end_utc_ms = Math.max(merged.recording_end_utc_ms, times.recording_end_utc_ms);
+  local.role = 'combined';
+  local.peer = peer;
+  // Serialize all blocks before replacing any. Escape markup in the downloaded script data.
+  const blocks = {'pair-meta': local, 'display-meta': merged, data: readData('data').concat(rows)};
+  return Object.entries(blocks).map(([id, value]) => [byId(id), JSON.stringify(value).replaceAll('<', '\\u003c')]);
+}
+
+function renderRestarts(tables) {
+  const target = byId('restarts');
+  target.replaceChildren();
+  if (tables.some(t => t.incomplete)) target.append(element('p', 'Some recovery records are missing. The table may omit restarts.'));
+  const rows = tables.flatMap(t => t.rows);
+  if (!rows.length) {
+    target.append(element('p', 'No completed restart recorded in the supplied session logs.'));
+    return;
+  }
+  const count = tables.reduce((n, t) => n + t.count, 0);
+  target.append(element('p', `Showing ${rows.length} of ${count} recorded restarts. All times are in seconds.`));
+  const box = element('div', undefined, 'table-scroll'), table = element('table');
+  const header = table.createTHead().insertRow(), body = table.createTBody();
+  for (const name of tables[0].columns) header.append(element('th', name));
+  for (const t of tables) t.rows.forEach((cells, i) => {
+    const row = body.insertRow();
+    for (const cell of cells) row.insertCell().textContent = cell;
+    for (const j of [0, 1]) {
+      const title = t.titles?.[i]?.[j];
+      if (typeof title === 'string') row.cells[j].title = title;
+    }
+  });
+  box.append(table);
+  target.append(box);
+}
+
+function showPairing() {
+  const local = readData('pair-meta'), peer = local.peer;
+  renderRestarts(peer ? [local.restarts, peer.restarts] : [local.restarts]);
+  if (!['gnb', 'combined'].includes(local.role)) return;
+  byId('pairing').hidden = false;
+  byId('pair-title').textContent = (peer ? 'gNB + nrUE' : 'gNB') + (local.run ? ' · ' + local.run : '');
+  if (!peer) return;
+  byId('import-ue').hidden = true;
+  byId('save-pair').hidden = false;
+  byId('pair-hint').textContent = 'Save a standalone report.html to reopen offline.';
+  const label = local.run && peer.run ? 'Run IDs match.' : 'A run ID was missing. Check that the files belong together.';
+  const delta = local.ue_start_delta_ms;
+  const start = delta === 0 ? 'Both recordings started together.' :
+    'The nrUE recording started ' + (Math.abs(delta) / 1000).toFixed(3) + ' s ' + (delta > 0 ? 'after' : 'before') + ' the gNB recording.';
+  byId('pair-status').textContent = label + ' ' + start + ' This comparison uses each computer’s recorded UTC. Clock synchronization is unverified.';
+  byId('exports').textContent = 'This report combines the plotted samples from both files. Full exports remain in the original session folders.';
+  byId('omissions').textContent = `The gNB report omitted ${local.omitted} curves (${local.omitted_families} entire families) and the nrUE report omitted ${peer.omitted} (${peer.omitted_families} entire families). Combining files cannot restore omitted points.`;
+  const offsets = [];
+  for (const [source, clock] of [['gNB', display], ['nrUE', display.nrue_core]]) {
+    if (!clock?.core_clock_ahead_ms) continue;
+    const ms = clock.core_clock_ahead_ms;
+    offsets.push(`The ${source} report shifted ${clock.corrected_core_capture} by ${Math.abs(ms)} ms ${ms > 0 ? 'earlier' : 'later'} on the elapsed time axis.`);
+  }
+  if (offsets.length) offsets.push('Show UTC keeps the original timestamps.');
+  byId('core-offset').textContent = offsets.join(' ');
+  byId('metadata-title').textContent = 'Original gNB Metadata and nrUE Import Details';
+  byId('ue-info').textContent = JSON.stringify(peer, null, 2);
+  byId('ue-config').textContent = JSON.stringify(peer.configurations, null, 2);
+  for (const card of document.querySelectorAll('.config-grid div')) {
+    const label = card.querySelector('dt').textContent, value = card.querySelector('dd');
+    const gnb = local.cards[label], ue = peer.cards[label];
+    if (ue === 'Unavailable' || ue === gnb) continue;
+    const known = ue.split(' / ').filter(part => !part.includes('Unavailable'));
+    if (known.length && known.every(part => gnb.split(' / ').includes(part))) continue;
+    value.textContent = gnb === 'Unavailable' ? 'nrUE ' + ue : 'gNB ' + gnb + ' · nrUE ' + ue;
+  }
+}
+
+async function importUE(file) {
+  if (!file || byId('import-ue').disabled || byId('import-ue').hidden) return;
+  byId('import-ue').disabled = true;
+  byId('pair-error').textContent = '';
+  byId('pair-status').textContent = 'Reading the nrUE report…';
+  try {
+    const blocks = combine(await file.text());
+    const originals = blocks.map(([tag]) => tag.textContent);
+    try {
+      for (const [tag, value] of blocks) tag.textContent = value;
+      startReport();
+    } catch (error) {
+      blocks.forEach(([tag], i) => { tag.textContent = originals[i]; });
+      startReport();
+      throw error;
+    }
+  } catch (error) {
+    byId('pair-status').textContent = '';
+    byId('pair-error').textContent = error.name === 'Error' ? error.message : 'Could not read the file. Choose a complete nrUEreport.html.';
+  } finally {
+    byId('ue-file').value = '';
+    byId('import-ue').disabled = false;
+  }
+}
+
+byId('import-ue').onclick = () => byId('ue-file').click();
+byId('ue-file').onchange = e => importUE(e.target.files[0]);
+const pairing = byId('pairing');
+pairing.ondragover = e => { e.preventDefault(); pairing.classList.add('drag'); };
+pairing.ondragleave = () => pairing.classList.remove('drag');
+pairing.ondrop = e => {
+  e.preventDefault();
+  pairing.classList.remove('drag');
+  importUE(e.dataTransfer.files[0]);
+};
+byId('save-pair').onclick = () => {
+  // Save the data and the renderer. The browser rebuilds the interactive plots on open.
+  const page = document.documentElement.cloneNode(true);
+  page.querySelector('#plots').replaceChildren();
+  const file = new Blob(['<!doctype html>\n', page.outerHTML], {type:'text/html;charset=utf-8'});
+  const link = element('a');
+  link.href = URL.createObjectURL(file);
+  link.download = 'report.html';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+};
+
+function startReport() {
+  preparePlots();
+  byId('clock-warning').hidden = !display.clock_step_domains.length;
+  byId('clock-missing').hidden = !display.clock_mapping_unavailable_domains.length;
+  basis = 0;
+  explicitOrigin = false;
+  scenarioDuration = null;
+  byId('scenario-start').value = byId('scenario-duration').value = '';
+  byId('show-utc').checked = false;
+  byId('show-utc').disabled = originUtc === null;
+  byId('scenario-status').textContent = originUtc === null
+    ? 'No UTC reference is available. See the full exports for unmapped records.'
+    : 'Zero uses the recording start. The actual scenario launch time has not been supplied.';
+  reset();
+  showPairing();
+}
+startReport();
