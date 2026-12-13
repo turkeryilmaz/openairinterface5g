@@ -196,8 +196,8 @@ def number(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def read_metadata(directory: Path) -> dict:
-    path = directory / "metadata.json"
+def read_metadata(directory: Path, filename: str = "metadata.json") -> dict:
+    path = directory / filename
     if not path.is_file():
         return {}
     with path.open("rb") as source:
@@ -652,6 +652,13 @@ class Report:
         if attempts_root.is_dir():
             context = dict(capture=capture, attempt="session", role=role, host=f"unknown-host:{capture}",
                            host_known=False, boot=None)
+            try:
+                journal = read_metadata(root, "status.json").get("journal")
+            except (OSError, ValueError):
+                self.warnings["unreadable_session_status"] += 1
+            else:
+                if isinstance(journal, dict) and (journal.get("dropped_bytes") or journal.get("write_errors")):
+                    self.warnings["incomplete_recovery_journals"] += 1
             self.ingest_observations(root, "recovery", context)
         self.db.commit()
 
@@ -931,16 +938,73 @@ class Report:
                     self.warnings["event_families_omitted_by_series_limit"] += 1
         return result, max(0, total - len(result))
 
-    def display_metadata(self) -> dict:
+    def restart_timings(self) -> dict:
+        """Pair consecutive workers in a single supervisor journal, even if a log rotated."""
+        rows = []
+        count = 0
+        previous = None
+        per_capture = Counter()
+
+        def seconds(start, end):
+            if integer(start) is None or integer(end) is None or not 0 <= start <= end:
+                return None
+            return (end - start) / 1e9
+
+        query = ("SELECT capture,role,mono,name,fields FROM events WHERE attempt='session' AND category='recovery' "
+                 "AND name IN ('recovery_attempt_finished','recovery_attempt_started','recovery_attempt_worker_started') "
+                 "AND mono IS NOT NULL ORDER BY capture,mono,id")
+        for capture, role, mono, name, data in self.db.execute(query):
+            event = json.loads(data)
+            ordinal = integer(event.get("ordinal"))
+            if name == "recovery_attempt_finished":
+                previous = event
+                previous.update(capture=capture, finished_ns=mono)
+                continue
+            if (not previous or previous["capture"] != capture or not ordinal or ordinal < 2
+                    or previous.get("ordinal") != ordinal - 1 or previous.get("session_id") != event.get("session_id")):
+                if name == "recovery_attempt_worker_started" and ordinal and ordinal > 1:
+                    self.warnings["unpaired_restart_events"] += 1
+                continue
+            if name == "recovery_attempt_started":
+                previous["next_launch_ns"] = event.get("actual_launch_monotonic_ns")
+                continue
+            stop = previous.get("recovery_stop_sent_ns")
+            exited = previous.get("worker_exit_observed_ns")
+            finished = previous["finished_ns"]
+            launch = previous.get("next_launch_ns")
+            decision = previous.get("policy_decision")
+            if not isinstance(decision, dict):
+                decision = {}
+            reason = previous.get("recovery_stop_reason") or decision.get("reason", "unknown")
+            count += 1
+            if per_capture[capture] < 100:
+                per_capture[capture] += 1
+                rows.append(dict(capture=capture, role=role, attempt=ordinal - 1, reason=reason,
+                                 retry_timer=decision.get("retry_timer"),
+                                 watch_s=seconds(previous.get("watch_since_ns"), stop),
+                                 shutdown_s=seconds(stop, exited), cleanup_s=seconds(exited, finished),
+                                 retry_wait_s=seconds(finished, launch), launch_s=seconds(launch, mono),
+                                 stop_to_start_s=seconds(stop, mono), exit_to_start_s=seconds(exited, mono),
+                                 group_kill_s=seconds(stop, previous.get("group_kill_sent_ns")),
+                                 cleanup_kill_s=seconds(exited, previous.get("cleanup_kill_sent_ns"))))
+            previous = None
+        incomplete = any(self.warnings[key] for key in ("unpaired_restart_events", "incomplete_recovery_journals",
+                                                         "unreadable_session_status"))
+        return {"count": count, "rows": rows, "incomplete": incomplete}
+
+    def display_metadata(self, core_clock_ahead_ms: float = 0, core_capture: str | None = None) -> dict:
         anchors = {}
-        for domain, minimum in self.db.execute("SELECT domain,MIN(mono) FROM events WHERE mono IS NOT NULL GROUP BY domain"):
+        domains = self.db.execute("SELECT domain,MIN(mono),capture FROM events WHERE mono IS NOT NULL GROUP BY domain")
+        for domain, minimum, capture in domains:
             row = self.db.execute("SELECT mono,utc FROM events WHERE domain=? AND mono IS NOT NULL AND utc IS NOT NULL "
                                   "ORDER BY mono,id LIMIT 1", (domain,)).fetchone()
-            anchors[domain] = {"utc_ms": (row[1] - row[0] + minimum) / 1e6 if row else None}
+            correction = core_clock_ahead_ms if capture == core_capture else 0
+            anchors[domain] = {"utc_ms": (row[1] - row[0] + minimum) / 1e6 - correction if row else None}
         utc = self.db.execute("SELECT MIN(utc) FROM events WHERE utc IS NOT NULL").fetchone()[0]
         mapped = [value["utc_ms"] for value in anchors.values() if value["utc_ms"] is not None]
         return {"domain_anchors": anchors, "recording_start_utc_ms": min(mapped) if mapped else utc / 1e6 if utc is not None else None,
-                "scenario_start_utc_ms": None, "scenario_duration_seconds": None,
+                "scenario_start_utc_ms": None, "scenario_duration_seconds": None, "core_clock_ahead_ms": core_clock_ahead_ms,
+                "corrected_core_capture": core_capture,
                 "time_alignment": "Monotonic within each domain; initial cross-domain offsets use unverified host UTC.",
                 "elapsed_anchor_policy": "First paired UTC/monotonic observation per domain; later wall-clock steps do not reanchor elapsed time.",
                 "clock_step_domains": [row[0] for row in self.db.execute(
@@ -1011,6 +1075,39 @@ def configuration_cards(metadata: dict) -> str:
     return "".join(cards)
 
 
+def restart_table(timings: dict) -> str:
+    rows = timings.get("rows", [])
+    warning = ("<p>Some recovery records are missing. The table may omit restarts.</p>" if timings.get("incomplete") else "")
+    if not rows:
+        return warning + "<p>No completed restart recorded in the supplied session logs.</p>"
+    columns = (("watch_s", "Watchdog"), ("shutdown_s", "Shutdown"), ("cleanup_s", "Cleanup"),
+               ("retry_wait_s", "Retry Wait"), ("launch_s", "Launch"), ("stop_to_start_s", "Stop to Start"),
+               ("exit_to_start_s", "Exit to Start"), ("group_kill_s", "SIGKILL After Stop"),
+               ("cleanup_kill_s", "Cleanup SIGKILL After Exit"))
+    reasons = {"ue_dl_completed_progress_stalled": "Downlink processing stalled",
+               "ue_tx_completed_progress_stalled": "Transmit processing stalled",
+               "radio_rx_progress_stalled": "Radio reception stalled",
+               "persistent_local_tx_schedule_errors": "Repeated transmit timing errors",
+               "persistent_local_tx_no_progress": "Radio transmission stalled",
+               "cell_present_attempt_expired": "Connection attempt timed out"}
+    header = "".join(f"<th>{label}</th>" for _, label in columns)
+    body = []
+    for row in rows:
+        cells = "".join("<td>—</td>" if row[key] is None else f"<td>{row[key]:.3f}</td>" for key, _ in columns)
+        role = "gNB" if row["role"] == "gnb" else "nrUE"
+        attempt = row["attempt"]
+        raw = str(row["reason"])
+        reason = reasons.get(raw, raw.replace("_", " "))
+        timer = row.get("retry_timer") or "—"
+        body.append(f'<tr><td title="{html.escape(row["capture"], quote=True)}">{role} {row["capture"][:3]}'
+                    f' · {attempt} → {attempt+1}</td><td title="{html.escape(raw, quote=True)}">{html.escape(reason)}</td>'
+                    f'<td>{html.escape(str(timer))}</td>{cells}</tr>')
+    return (f'{warning}<p>Showing {len(rows)} of {timings["count"]} recorded restarts. All times are in seconds.</p>'
+            '<div class="table-scroll"><table><thead><tr><th>Capture · Attempts</th><th>Reason</th>'
+            f'<th>Retry Timer</th>{header}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
 def render_html(metadata: dict, plots: list, export_prefix: str = "") -> str:
     def safe_json(value: Any) -> str:
         # JSON text is embedded as inert data, with script delimiters escaped.
@@ -1021,7 +1118,11 @@ def render_html(metadata: dict, plots: list, export_prefix: str = "") -> str:
     scopes = "".join("<li>" + html.escape(item) + "</li>" for item in SCOPES)
     configurations = [{key: row.get(key) for key in ("capture", "attempt", "role", "recorded_configuration")}
                       for row in metadata.get("inputs", []) if "recorded_configuration" in row]
+    ahead = metadata.get("display", {}).get("core_clock_ahead_ms", 0)
     return template.substitute(data=safe_json(plots), display=safe_json(metadata.get("display", {})),
+                               restarts=restart_table(metadata.get("restart_timings", {})),
+                               core_offset=(f"Elapsed time subtracts {ahead} ms from the core clock. "
+                                            "Show UTC and the exports retain the original timestamps." if ahead else ""),
                                script=javascript, scopes=scopes, cards=configuration_cards(metadata),
                                configurations=html.escape(json.dumps(configurations, indent=2, ensure_ascii=True)),
                                facts=html.escape(json.dumps(metadata, indent=2, ensure_ascii=True)),
@@ -1035,7 +1136,7 @@ def render_html(metadata: dict, plots: list, export_prefix: str = "") -> str:
 
 def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: float = 5,
              max_plot_points: int = 2000, max_plot_series: int = 128, allow_nested_output: bool = False,
-             min_free_bytes: int = 512 * 1024 * 1024, _combined: bool = False) -> dict:
+             min_free_bytes: int = 512 * 1024 * 1024, _combined: bool = False, core_clock_ahead_ms: float = 0) -> dict:
     if not inputs:
         raise ValueError("provide at least one --gnb, --ue or --core capture")
     if not math.isfinite(clock_step_ms) or clock_step_ms <= 0 or not 2 <= max_plot_points <= 10000 or not 1 <= max_plot_series <= 256:
@@ -1043,6 +1144,9 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
     if type(min_free_bytes) is not int or min_free_bytes < 0:
         raise ValueError("free-space reserve must be a nonnegative integer number of bytes")
     roots = [(role, path.resolve(strict=True)) for role, path in inputs]
+    core_inputs = [path for role, path in roots if role == "core"]
+    if not math.isfinite(core_clock_ahead_ms) or (core_clock_ahead_ms and len(core_inputs) != 1):
+        raise ValueError("a finite core clock correction requires exactly one explicit --core capture")
     if any(not path.is_dir() for _, path in roots):
         raise ValueError("capture input is not a directory")
     if len({path for _, path in roots}) != len(roots):
@@ -1079,12 +1183,16 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
     report = None
     try:
         report = Report(output, clock_step_ms, max_plot_points, max_plot_series, min_free_bytes)
+        corrected_core = None
         for ordinal, (role, path) in enumerate(roots, 1):
-            report.ingest(path, role, f"{ordinal:03d}-{role}-{path.name}")
+            capture = f"{ordinal:03d}-{role}-{path.name}"
+            if core_clock_ahead_ms and path == core_inputs[0]:
+                corrected_core = capture
+            report.ingest(path, role, capture)
         segments = report.segment_clocks()
         count, recovery_count = report.export()
         plots, omitted = report.plots()
-        display = report.display_metadata()
+        display = report.display_metadata(core_clock_ahead_ms, corrected_core)
         # Keep empty directions attached to the actual capture, including when
         # another gNB does have BLER or a source family was cut by the plot cap.
         for ordinal, (role, path) in enumerate(roots, 1):
@@ -1114,6 +1222,7 @@ def generate(inputs: list[tuple[str, Path]], output: Path, *, clock_step_ms: flo
         metadata = {"schema_version": 1, "kind": "offline_flight_timeline", "status": "complete",
                     "inputs": report.inputs, "selected_native_event_ids": sorted(SELECTED), "normalized_rows": count,
                     "recovery_duration_rows": recovery_count, "clock_segment_count": segments,
+                    "restart_timings": report.restart_timings(),
                     "clock_step_threshold_ms": clock_step_ms, "cross_host_alignment": "unverified",
                     "cross_host_uncertainty_ns": None, "clock_segment_policy": "adjacent wall-minus-monotonic offset change",
                     "chrony_policy": "tracking observations retained in events; no calibrated uncertainty bound",
@@ -1176,6 +1285,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True,
                         help="new external report directory, or selected GNB_CAPTURE/report for paired output")
     parser.add_argument("--clock-step-ms", type=float, default=5, help="offset jump threshold in milliseconds (default 5)")
+    parser.add_argument("--core-clock-ahead-ms", type=float, default=0,
+                        help="measured core minus RAN clock difference in ms, for the elapsed-time display only")
     parser.add_argument("--max-plot-points", type=int, default=2000, help="sampled points/series (default 2000; full exports retained)")
     parser.add_argument("--max-plot-series", type=int, default=128, help="plotted series (default 128; full exports retained)")
     args = parser.parse_args()
@@ -1184,7 +1295,8 @@ def main() -> int:
         combined = (len(args.gnb) == 1 and bool(args.ue)
                     and args.output.absolute() == args.gnb[0].resolve() / "report")
         result = (generate_combined if combined else generate)(inputs, args.output,
-                          clock_step_ms=args.clock_step_ms, max_plot_points=args.max_plot_points,
+                          clock_step_ms=args.clock_step_ms, core_clock_ahead_ms=args.core_clock_ahead_ms,
+                          max_plot_points=args.max_plot_points,
                           max_plot_series=args.max_plot_series)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.exit(2, f"timeline: {error}\n")

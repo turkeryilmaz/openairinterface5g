@@ -275,11 +275,16 @@ The UPF must reach the gNB's N3 address. In this example the core host
 (`10.6.61.8`) routes traffic to the AMF (`192.168.70.132`) and UPF
 (`192.168.70.134`). If the gNB has a local Docker bridge with the same
 addresses, check which host receives the packets before starting. The
-profiles leave routing and firewall settings unchanged.
+profiles leave routing and firewall settings unchanged. The UPF must either
+translate the UE source address or provide a return route to the UE address
+pool from the traffic server. The UE client binds to its tunnel address and
+interface even if the gNB is also reachable over Ethernet.
 
 Use the same revision and run ID on all three hosts. Start the collector on
 the core host first. It needs access to the Docker logs and, with `--pcap`,
 permission to run dumpcap. The core host only needs the Python tools.
+The example stops core collection after ten minutes. Increase `--duration`
+to cover setup, the full experiment and shutdown.
 
 ```sh
 # Core host
@@ -696,6 +701,22 @@ RADIO_TX events describe sample acceptance; they do not prove RF delivery.
 
 ## Summaries and the combined timeline
 
+**Watchdog and Restart Times** shows consecutive modem launches within
+each recovery session. A long pause can start well before the stop request.
+For example, the UE can wait 120 seconds for its connection context and
+then confirm the condition before asking the modem to stop. After SIGINT,
+the supervisor normally allows 10 seconds for shutdown before trying
+SIGKILL on the modem process group. This deadline cannot guarantee when
+the operating system will finish terminating a process.
+
+Stop to Start includes shutdown, cleanup, the remaining retry wait and launch.
+The supervisor schedules successive retries after 5, 15, 30 and then 60 seconds.
+An active network timer can delay a retry further. Cleanup can overlap that
+wait, so the table counts only the part still left after cleanup. Exit to
+Start also works when a modem exits on its own. Each interval uses one
+host's monotonic clock. Older captures can lack individual timestamps.
+Starting a new process does not establish that the UE is connected again.
+
 `summary.py` supplies `AttemptTimeline` for the readable `[FLIGHT OBSERVED]`
 lines and `SessionSummary` for attempt/session totals. Their times are Python
 collector receipt observations on the host, including elapsed monotonic time;
@@ -761,6 +782,14 @@ unchanged. The report reads core text/metadata, not packet payloads. With both
 roles selected, `--output GNB_CAPTURE/report` instead places the combined
 `report.html` beside the local gNB report, with its exports under a new
 `combined/` child. Existing combined output is never replaced.
+
+Synchronize host clocks before recording when possible. For one separate
+core with a measured, stable clock difference, pass `--core-clock-ahead-ms`
+to `timeline.py`. For example, use `250` if the core was 250 ms ahead of
+the radio hosts or `-250` if it was behind. This adjusts only the elapsed-time
+plots for the one directory supplied with `--core`. Local packet captures
+keep their host's clock. Show UTC and the event files retain the recorded times. A single
+offset cannot correct clock drift or prove the timing of individual packets.
 
 The output contains `events.csv`, `events.jsonl`, `recovery.csv`,
 `clock_segments.csv`, `metadata.json`, per-attempt decoded source records under

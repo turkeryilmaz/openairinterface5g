@@ -45,7 +45,7 @@ with initial alignment based on unverified host UTC. Missing observations remain
 <p>Full Selected Records: <a href="${export_prefix}events.csv">CSV</a>, <a href="${export_prefix}events.jsonl">JSONL</a>.
 <a href="${export_prefix}recovery.csv">Observed Recovery Durations</a>. <a href="${export_prefix}clock_segments.csv">Clock Segments</a>.
 <a href="${export_prefix}metadata.json">Report Metadata</a>.</p>
-<p>$clock_warning</p>
+<p>$clock_warning $core_offset</p>
 <details class="reading"><summary>How to Read the Timings and Sampled Data</summary>
 <ul>$scopes</ul><p>Graphs use bounded display data. MCS includes every observation up to its separately declared limit; other curves can use uniform selection.
 Rare events and peaks can be omitted. Recording Details lists displayed, available and nonzero counts and the selection policy.
@@ -73,6 +73,22 @@ TDD means Time Division Duplex, using a time pattern. TDD slot/symbol counts are
 <p>HARQ means Hybrid Automatic Repeat Request. Attempt limits include the first transmission. Round 0 is the initial attempt;
 round 1 is the first retry. Use the recorded limit, which can vary by direction and capture.</p>
 </details><details><summary>Configuration Sources and Recorded Variants</summary><pre>$configurations</pre></details></section>
+<section class="config-box"><h2>Watchdog and Restart Times</h2>
+<p>Shutdown measures how long the old modem took to exit after the watchdog asked it to stop.
+Stop to Start ends when the supervisor launches the next modem. Radio synchronization and reconnection come later.</p>
+$restarts
+<details><summary>How to Read the Restart Times</summary>
+<p>Watchdog starts at the last observed progress, the start of the connection attempt or the first sign of a radio fault.
+It includes confirmation time and ends when the supervisor sends SIGINT. It is separate from Stop to Start.</p>
+<p>Shutdown ends when the supervisor observes the modem exit. Cleanup includes closing logs and checking for leftover processes.
+Retry Wait measures the remaining delay after cleanup. Retry Timer identifies which deadline set the earliest allowed start.
+The process timer spaces out repeated restarts. A NAS registration wait or an RRC connection wait can extend that delay.
+Launch covers preparation and starting the next process.
+Exit to Start also covers unexpected exits. The two SIGKILL columns show forced stops during shutdown
+(seconds after SIGINT) or cleanup of remaining child processes (seconds after modem exit).</p>
+<p>These intervals use one supervisor's monotonic clock. A dash means that the event was missing or did not apply.
+The table shows up to 100 restarts per capture and requires consecutive attempts in the same session.
+The CSV and JSONL exports contain all recorded session events.</p></details></section>
 <details class="reading"><summary>Metric Guide and Availability</summary>
 <div class="table-scroll"><table><thead><tr><th>Metric</th><th>Meaning and Interpretation</th><th>Availability in This Report</th></tr></thead><tbody>
 <tr><td>RSSI / dBm</td><td>Received Signal Strength Indicator includes wanted signal, interference and noise over its measurement bandwidth.</td><td>Unavailable as a calibrated curve. Digital sample levels in dBFS are a different measurement.</td></tr>

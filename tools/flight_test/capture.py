@@ -1287,6 +1287,10 @@ class FlightCapture:
         self.stop_sent_ns: Optional[int] = None
         self.recovery_stop_reason: Optional[str] = None
         self.recovery_stop_sent_ns: Optional[int] = None
+        self.watch_since_ns: Optional[int] = None
+        self.worker_exit_observed_ns: Optional[int] = None
+        self.group_kill_sent_ns: Optional[int] = None
+        self.cleanup_kill_sent_ns: Optional[int] = None
         self.kill_sent = False
         self.session_id = session_id or uuid.uuid4().hex
         self.policy = policy or RecoveryPolicy(args.recovery_stall, args.recovery_attempt, args.role)
@@ -1690,6 +1694,7 @@ class FlightCapture:
                 if leader_returncode is None and observed_returncode is not None:
                     leader_returncode = observed_returncode
                     leader_exit_ns = now_ns
+                    self.worker_exit_observed_ns = time.monotonic_ns()
                 self._drain_native(
                     native,
                     process.pid,
@@ -1967,7 +1972,7 @@ class FlightCapture:
         decision = self.policy.tick(time.monotonic_ns())
         self._record_policy_decision(writer, "tick", decision)
         if allow_actions and decision.action == "restart":
-            self._request_recovery_stop(self.process, decision.reason, writer)
+            self._request_recovery_stop(self.process, decision.reason, writer, decision.watch_since_ns)
         self.native_channel = {
             "sequence": channel.sequence,
             "invalid": channel.invalid,
@@ -2026,7 +2031,7 @@ class FlightCapture:
                                        scope="owned worker group; early default SIGTERM can omit recorder footer")
 
     def _request_recovery_stop(self, process: subprocess.Popen[bytes], reason: str,
-                              writer: BoundedRotatingWriter) -> None:
+                              writer: BoundedRotatingWriter, watch_since_ns: Optional[int] = None) -> None:
         if self._operator_stop_signal() is not None or self.recovery_stop_sent_ns is not None:
             return
 
@@ -2053,6 +2058,7 @@ class FlightCapture:
             raise
         self.recovery_stop_reason = reason
         self.recovery_stop_sent_ns = time.monotonic_ns()
+        self.watch_since_ns = watch_since_ns
         self.counters["recovery_stop_requests"] = self.counters.get("recovery_stop_requests", 0) + 1
         self.counters["graceful_group_signals"] += 1
         record("sent")
@@ -2078,6 +2084,7 @@ class FlightCapture:
             return
         try:
             os.killpg(process.pid, signal.SIGKILL)
+            self.group_kill_sent_ns = time.monotonic_ns()
             self.counters["forced_group_kills"] += 1
         except ProcessLookupError:
             pass
@@ -2424,13 +2431,14 @@ class RecoverySession:
             return "fenced"
         if state != "owned":
             return state
-        self._write("recovery_group_fence", process_group=group, signal=signal.SIGKILL, state="kill_sent")
         try:
             os.killpg(group, signal.SIGKILL)
         except ProcessLookupError:
             return "fenced"
         except PermissionError:
             return "ownership_unknown"
+        capture.cleanup_kill_sent_ns = time.monotonic_ns()
+        self._write("recovery_group_fence", process_group=group, signal=signal.SIGKILL, state="kill_sent")
         for _ in range(10):
             state = self._owned_group_state(capture)
             if state == "already_absent":
@@ -2578,6 +2586,11 @@ class RecoverySession:
                     exit_code=result.exit_code,
                     child_returncode=result.raw_returncode,
                     recovery_stop_reason=result.recovery_stop_reason,
+                    watch_since_ns=active_capture.watch_since_ns,
+                    recovery_stop_sent_ns=active_capture.recovery_stop_sent_ns,
+                    worker_exit_observed_ns=active_capture.worker_exit_observed_ns,
+                    group_kill_sent_ns=active_capture.group_kill_sent_ns,
+                    cleanup_kill_sent_ns=active_capture.cleanup_kill_sent_ns,
                     group_fence_state=fence_state,
                     policy_decision=result.policy_decision.__dict__ if result.policy_decision is not None else None,
                 )

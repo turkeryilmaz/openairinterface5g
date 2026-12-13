@@ -67,6 +67,8 @@ in local radio processing, not a weak-signal interval. `--flight-recovery-attemp
 defaults to 120 seconds: it bounds acquiring/restoring protocol context after
 synchronization or context loss. It stops during cell search and starts again
 when the UE synchronizes. Packet loss alone does not start either timer.
+In **Watchdog and Restart Times**, check Shutdown for the time the modem
+took to exit and Retry Wait for the delay still left after cleanup.
 [Recovery conditions](README.md#automatic-ue-recovery).
 
 Output defaults to `cmake_targets/log/FlightTests/YYYY-MM-DD`; the terminal

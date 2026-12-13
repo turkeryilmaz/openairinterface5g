@@ -105,6 +105,8 @@ class Decision:
     action: str
     reason: str
     not_before_ns: int = 0
+    watch_since_ns: Optional[int] = None
+    retry_timer: Optional[str] = None
 
 
 class RecoveryPolicy:
@@ -408,7 +410,7 @@ class RecoveryPolicy:
             return Decision("observe", self.blocked_reason)
         for fault in self.radio_tx_faults.values():
             if fault["qualified"] and 0 <= now_ns - fault["last_source_ns"] <= 3 * NANOSECOND:
-                return Decision("restart", fault["reason"])
+                return Decision("restart", fault["reason"], watch_since_ns=fault["since_source_ns"])
         if self.role == "gnb":
             if self.radio_progress_observed:
                 return Decision("observe", "gnb_radio_progress_observed")
@@ -423,13 +425,13 @@ class RecoveryPolicy:
             if self.stall_suspected_ns is None:
                 self.stall_suspected_ns = now_ns
             elif now_ns - self.stall_suspected_ns >= NANOSECOND:
-                return Decision("restart", "radio_rx_progress_stalled")
+                return Decision("restart", "radio_rx_progress_stalled", watch_since_ns=self.rx_changed_ns)
         if self.input_changed_ns is not None and now_ns - self.input_changed_ns <= 3 * NANOSECOND:
             for field, (_, changed_ns) in self.completions.items():
                 if now_ns - changed_ns >= self.stall_ns:
                     suspected = self.worker_suspected_ns.setdefault(field, now_ns)
                     if now_ns - suspected >= NANOSECOND:
-                        return Decision("restart", field + "_progress_stalled")
+                        return Decision("restart", field + "_progress_stalled", watch_since_ns=changed_ns)
         else:
             self.worker_suspected_ns.clear()
         if now_ns < max(self.not_before_ns, self.rrc_hold_ns):
@@ -444,7 +446,7 @@ class RecoveryPolicy:
                 self.attempt_expiry_check = (now_ns, self.last_sample_ns)
             first_check, source_sample = self.attempt_expiry_check
             if self.last_sample_ns >= first_check + NANOSECOND and self.last_sample_ns > source_sample:
-                return Decision("restart", "cell_present_attempt_expired")
+                return Decision("restart", "cell_present_attempt_expired", watch_since_ns=self.cell_attempt_ns)
             return Decision("observe", "confirm_cell_present_attempt_expired", first_check + NANOSECOND)
         self.attempt_expiry_check = None
         if self.pdu_active:
@@ -463,7 +465,7 @@ class RecoveryPolicy:
             delay = (5, 15, 30, 60)[min(self.failures - 1, 3)]
             reason = ("controlled_radio_recovery" if controlled_recovery
                       else f"unexpected_nonzero_exit_{returncode}_after_positive_radio_progress")
-            return Decision("retry", reason, now_ns + delay * NANOSECOND)
+            return Decision("retry", reason, now_ns + delay * NANOSECOND, retry_timer="process")
         if self.blocked_reason:
             return Decision("stop", self.blocked_reason)
         if self.last_sample_ns is None:
@@ -472,9 +474,11 @@ class RecoveryPolicy:
             return Decision("stop", "unclassified_zero_exit")
         self.failures += 1
         delay = (5, 15, 30, 60)[min(self.failures - 1, 3)]
-        deadline = max(self.not_before_ns, self.rrc_hold_ns, now_ns + delay * NANOSECOND)
+        process_deadline = now_ns + delay * NANOSECOND
+        deadline = max(self.not_before_ns, self.rrc_hold_ns, process_deadline)
+        timer = "process" if deadline == process_deadline else "NAS" if deadline == self.not_before_ns else "RRC"
         reason = "controlled_recovery" if controlled_recovery else f"unrequested_exit_{returncode}"
-        return Decision("retry", reason, deadline)
+        return Decision("retry", reason, deadline, retry_timer=timer)
 
     def snapshot(self) -> dict[str, Any]:
         return {"role": self.role, "generation": self.generation, "failures": self.failures,
