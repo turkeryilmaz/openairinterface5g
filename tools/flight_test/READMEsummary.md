@@ -50,6 +50,11 @@ list are accepted. Any `flight-core-*` option also enables core collection.
 A remote core needs the standalone collector on that machine; `logx` does not
 log in remotely. [Core collection](README.md#core-logs-and-packet-capture).
 
+For **three computers**, use `gnb.n28.25prb.x310.remote5gc.flight.conf` and
+`nrue.n28.25prb.x310.remote5gc.flight.conf` in the same configuration folder.
+They enable logging, recovery, local HTML reports and bidirectional traffic.
+Check the routes to the core first. [Three-host commands](README.md#using-a-separate-core-host).
+
 `--flight-pcap-profile all` captures every packet instead of the default filter.
 Radio sample traffic can fill its quota quickly. Any `flight-pcap-*` option
 implicitly enables capture; custom interface/filter values override defaults.

@@ -262,6 +262,46 @@ installation is attempted. Local core logs are useful even when registration
 succeeds: AMF/SMF/UPF events help distinguish a radio recovery failure from
 session-context or forwarding problems.
 
+### Using a Separate Core Host
+
+The n28 X310 examples below use three computers. The gNB binds its N2 control
+and N3 user-plane sockets and its iperf3 server to its own LAN address
+(`10.6.61.10` in the example). The nrUE sends traffic to that server through
+its data tunnel. Change the gNB address in both files and check the LAN prefix,
+AMF address, subscriber, slice and DNN against your deployment.
+
+The gNB must reach the AMF on SCTP port 38412 and the UPF on UDP port 2152.
+The UPF must reach the gNB's N3 address. In this example the core host
+(`10.6.61.8`) routes traffic to the AMF (`192.168.70.132`) and UPF
+(`192.168.70.134`). If the gNB has a local Docker bridge with the same
+addresses, check which host receives the packets before starting. The
+profiles leave routing and firewall settings unchanged.
+
+Use the same revision and run ID on all three hosts. Start the collector on
+the core host first. It needs access to the Docker logs and, with `--pcap`,
+permission to run dumpcap. The core host only needs the Python tools.
+
+```sh
+# Core host
+python3 tools/flight_test/flight_auxiliary.py --output "$HOME/flight-captures/core" \
+  --run-id takeoff1 --duration 600 --core-logs amf smf upf --pcap
+
+# gNB host, from the repository root
+sudo cmake_targets/ran_build/build/nr-softmodem \
+  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.remote5gc.flight.conf \
+  --flight-run-id takeoff1 --flight-output "$HOME/flight-captures"
+
+# nrUE host, from the repository root
+sudo cmake_targets/ran_build/build/nr-uesoftmodem \
+  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.remote5gc.flight.conf \
+  --flight-run-id takeoff1 --flight-output "$HOME/flight-captures"
+```
+
+Both modems generate their local reports after shutdown. Make the three
+finished directories readable on one host and [build the combined report](#summaries-and-the-combined-timeline)
+with `--gnb`, `--ue` and `--core`. The shared run ID helps identify the files.
+It does not transfer them or align the clocks.
+
 ### Automatic Packet Capture
 
 Add `pcap`, for example `--flight logx pcap report`. Any explicit
