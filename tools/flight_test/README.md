@@ -2,36 +2,170 @@
 
 For the short setup and command guide, start with [READMEsummary.md](READMEsummary.md).
 
+## Run a Flight Test With Two or Three Computers
+
+Choose the pair of configuration files that matches where the 5G core (5GC) runs.
+Both setups start the gNB and nrUE with just `-O`. The only extra command during a
+test is on a **separate core computer** if you want to collect its logs.
+
+| Where the core runs | gNB and nrUE filename ending | Who collects core logs? |
+|---|---|---|
+| [On the gNB computer](#using-the-gnb-computer-for-the-core) | `.x310.flight.conf` | The gNB starts collection with `logx`. |
+| [On a third computer](#using-a-separate-core-host) | `.x310.remote5gc.flight.conf` | Run `flight_auxiliary.py` on that computer. |
+
+### Before the First Run
+
+1. Build both modems from the **same commit**. Run the commands below from the
+   repository root on each computer. The nrUE resolves its `uecap_file` path
+   from this directory. Keep the matching `tools/flight_test/` directory in place.
+2. Check the [n28 X310 profiles and capability XML](../../targets/PROJECTS/GENERIC-NR-5GC/CONF).
+   The examples use one antenna, 25 PRBs, 765.750 MHz downlink and 710.750 MHz
+   uplink. Set the USRP addresses, subdevices, clock sources and gains for your
+   hardware. The example uses an attenuated cable. Check the RF connections and
+   power limits before transmitting. The profiles do not configure an emulator.
+3. Start the core as usual. Check the gNB's PLMN, tracking area and slice, then
+   match the nrUE's `uicc0` subscriber, DNN and slice to the core. Replace the
+   example subscriber with your lab settings. Keep subscriber credentials private.
+4. Check for Python 3, iperf3 and dumpcap on both radio computers. Use an iperf3
+   version that supports bidirectional UDP. Leave port 5201 free on the gNB and
+   allow both TCP and UDP on the test path. The collector needs permission to
+   run dumpcap and to read Docker logs wherever it collects core logs.
+5. Synchronize the computer clocks before the run when possible. All four
+   profiles use `flight-run-id = "takeoff1";`. For the next experiment, append
+   `--flight-run-id takeoff2` to **both** modem commands and use `--run-id takeoff2`
+   on a separate core. This label helps you match recordings across computers.
+   Each launch creates a new directory even if you reuse a label.
+
+The profiles enable logging, filtered packet capture, automatic recovery, local
+HTML reports and [bidirectional iperf3 traffic](#automatic-udp-traffic) at
+1.1 Mbit/s per direction. They also enable [continuous RX gain control](#gain-observations)
+and [relative TX power control](#managed-tx-power-modes). The nrUE's `agc = 0;`
+disables the older gain control during cell search. The flight controller uses
+`agc-mode = "continuous";` and `agc-directions = "both";`.
+
+### Using the gNB Computer for the Core
+
+1. On the gNB computer, check the core bridge address. The example uses
+   `192.168.70.129/26` for both `GNB_IPV4_ADDRESS_FOR_NG_AMF` and
+   `GNB_IPV4_ADDRESS_FOR_NGU`. The AMF container has its own address,
+   `192.168.70.132`. Set `flight-traffic-bind` on the gNB and
+   `flight-traffic-peer` on the nrUE to the same reachable gNB address
+   (`192.168.70.129`, without the prefix length).
+2. Start the gNB. Its `logx` setting collects logs from `oai-amf`, `oai-smf`
+   and `oai-upf` in the gNB session's `auxiliary/` directory. If your containers
+   have different names, [select the actual sources](#core-logs-and-packet-capture).
+   No separate core collector is needed.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-softmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.flight.conf
+   ```
+
+3. Once the gNB has connected to the AMF, start the nrUE on the other computer.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-uesoftmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.flight.conf
+   ```
+
+4. [Check traffic and save the reports](#check-traffic-and-save-the-reports).
+
+### Using a Separate Core Host
+
+1. On the gNB, use the gNB computer's own LAN address and prefix for
+   `GNB_IPV4_ADDRESS_FOR_NG_AMF` and `GNB_IPV4_ADDRESS_FOR_NGU` (here
+   `10.6.61.10/23`). Set `flight-traffic-bind` on the gNB and
+   `flight-traffic-peer` on the nrUE to `10.6.61.10` without `/23`.
+   The nrUE reaches that server through the UE data tunnel and the UPF.
+   The nrUE does not need to be on the gNB's Ethernet network.
+2. Check routing in both directions. In this example the core computer
+   (`10.6.61.8`) routes traffic to the AMF (`192.168.70.132`, SCTP 38412)
+   and UPF (`192.168.70.134`, UDP 2152). Keep `amf_ip_address` pointed at
+   the reachable AMF. If the gNB also has a Docker bridge with the same
+   subnet, verify which computer receives the packets. The UPF must reach
+   the gNB's N3 address. The traffic server needs a return route to the UE
+   address pool unless the UPF translates the UE source address. The profiles
+   leave routing and firewall settings unchanged.
+3. **On the core computer**, start the collector before the gNB if you want
+   AMF, SMF and UPF logs and a packet capture from that machine. You only need
+   Python 3, the matching `tools/flight_test/` files, Docker log access and
+   dumpcap for `--pcap`. No OAI radio build is needed there.
+
+   ```sh
+   sudo python3 tools/flight_test/flight_auxiliary.py \
+     --output "$HOME/flight-captures/core" --run-id takeoff1 \
+     --duration 600 --core-logs amf smf upf --pcap
+   ```
+
+   The 600 seconds start when you launch the collector. Allow time for setup,
+   the test and shutdown. Increase `--duration` for a longer run or press
+   Ctrl-C to finish early. The collector prints the exact `auxiliary-*` directory
+   when it exits. It leaves the running core services alone. Skipping this step
+   still gives you both radio reports, without the remote core logs.
+4. **On the gNB computer**, start the gNB. These profiles use `log` because
+   the core containers are on the third computer.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-softmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.remote5gc.flight.conf
+   ```
+
+5. **On the nrUE computer**, start the nrUE once the gNB has connected to the AMF.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-uesoftmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.remote5gc.flight.conf
+   ```
+
+### Check Traffic and Save the Reports
+
+1. Wait for the nrUE to establish a PDU session and obtain an IP address on
+   `oaitun_ue1`. Look for `[TRAFFIC]` **receiver** lines with nonzero rates
+   on the gNB (uplink) and nrUE (downlink). The tunnel address alone does
+   not prove data reached both ends. If traffic is missing, check the peer
+   address, port 5201 and the return route through the UPF.
+2. Press Ctrl-C on the nrUE, then on the gNB. Stop the separate core collector
+   last if it is still running. Let each command finish writing its files.
+3. Look for `[FLIGHT] local timeline report` at the end of each modem's output.
+   The default parent directory is
+   `cmake_targets/log/FlightTests/YYYY-MM-DD/`. Each `gnb-session-*` or
+   `ue-session-*` directory contains `summary.txt`, `summary.json` and a
+   `report/` directory with `gNBreport.html` or `nrUEreport.html`.
+   You can copy either HTML file to a laptop and open it offline in Firefox.
+   If you ran with `sudo`, you may need permission to read the files.
+4. To see the radio events together, [combine the two HTML files in Firefox](#combine-the-two-html-reports-in-firefox).
+   For the full data, keep the modem session folders and the separate core's
+   `auxiliary-*` directory. Check `status.json` for missing logs or failed packet
+   capture. Packet captures contain unredacted data.
+
+### Combine the Two HTML Reports in Firefox
+
+1. Copy **gNBreport.html** and **nrUEreport.html** from the same experiment
+   to one computer. You only need these two files for the plots.
+2. Open **gNBreport.html** in Firefox. Click **Import nrUE Report** and
+   select **nrUEreport.html**, or drop the file on the import panel.
+3. Check that the selected recordings belong to the same test. The browser
+   rejects different run IDs and non-overlapping recording times. It keeps
+   the time difference between the two launches, using recorded UTC for the
+   initial alignment and each computer's monotonic clock for elapsed time.
+   An interruption in NTP updates can reduce the accuracy of this comparison.
+4. Click **Save Combined Report**. The downloaded **report.html** contains both
+   sets of plots, gain-control actions and restart times. It works offline,
+   including the UTC switch, zoom and curve selection. The browser processes
+   both files locally.
+
+The browser uses the points saved in each report. It cannot recover samples
+omitted from a plot or read logs from a third computer. The local gNB report
+already includes the core observations collected by `logx`. To include a
+separate core, analyze raw events or use older reports without the import
+button, [combine the full recordings](#combine-full-recordings).
+
 ## Quick Start and Flight Features
 
-The checked-in n28 flight examples and capability XML are in
-[`targets/PROJECTS/GENERIC-NR-5GC/CONF`](../../targets/PROJECTS/GENERIC-NR-5GC/CONF):
-
-- `gnb.n28.25prb.x310.flight.conf`
-- `nrue.n28.25prb.x310.flight.conf`
-- `uecap.n28.siso.5MHz.xml`
-
-These are the X310 SISO bench profiles: n28, 25 PRBs, DL 765.750 MHz and
-UL 710.750 MHz. Adapt the radio address/subdevice, core addresses and synthetic
-subscriber to your installation. The example subscriber must match the core.
-Use the same source commit at both ends. These profiles do not configure a
-channel emulator, and the gains are device settings rather than calibrated power.
-
-Run from the **repository root** so the example's relative `uecap_file` resolves:
-
-```sh
-sudo cmake_targets/ran_build/build/nr-softmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.flight.conf \
-  --flight logx pcap report recovery
-sudo cmake_targets/ran_build/build/nr-uesoftmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.flight.conf \
-  --flight log pcap report recovery
-```
-
-For another launch directory, use absolute `-O` and `--uecap_file` paths.
-OAI's ordinary current-directory statistics are written in the launch directory,
-so do not launch from the configuration directory. Additional flight files go
-under the selected flight output directory.
+The [steps above](#run-a-flight-test-with-two-or-three-computers) use the
+settings in the shipped profiles. For another launch directory, use absolute
+`-O` and `--uecap_file` paths. OAI writes ordinary statistics in the launch
+directory, so avoid launching from the configuration directory.
 
 | Feature | Effect |
 |---|---|
@@ -53,7 +187,7 @@ when disabling their collection. With no feature or collection option, logging
 is off. Unknown feature names fail before starting the radio. AGC settings are
 separate from the flight feature list.
 
-No systemd unit or separate capture command is required. The executable reads
+The radio computers need no systemd unit or separate capture command. Each modem reads
 these options before background processes, logging threads, or radio setup. It
 starts the bundled Python collector, which owns the OAI worker and enables
 the C recorder. Python 3 and the checkout's `tools/flight_test/` directory must
@@ -107,9 +241,13 @@ The saved final summary makes that distinction explicit.
 
 ## Automatic UDP traffic
 
-Add `traffic` to the usual flight setting on both endpoints. The gNB supervisor
-owns an iperf3 server, and the UE supervisor owns the client. No separate server
-command or service is needed. For the gNB:
+The n28 flight profiles already start an iperf3 server on the gNB and a client
+on the nrUE. To supply your own traffic, remove `traffic` from the `flight`
+list on **both** computers. You can leave the `flight-traffic-*` settings in
+place. The collector ignores them when automatic traffic is disabled.
+
+To enable traffic in another configuration, add `traffic` to both lists.
+For example, the gNB can start logging, recovery and traffic with these settings.
 
 ```conf
 flight = "log recovery traffic";
@@ -245,67 +383,13 @@ local systemd journal. In a `.conf` file use a string, such as
 also requests core collection; omitted sources use the three defaults.
 `flight-core-ip` observes a remote endpoint but cannot grant access to its logs.
 
-Collection uses local permissions and never starts, restarts or reconfigures a
-core component. A separate core machine needs the standalone collector there:
-
-```sh
-python3 tools/flight_test/flight_auxiliary.py \
-  --output /data/FlightTests/core --run-id takeoff1 --duration 3600 \
-  --core-logs amf smf upf
-```
-
-Use the same `--flight-run-id takeoff1` on gNB/UE (and `--run-id` on a separate
-collector). It labels the experiment; it does not synchronize clocks. Missing
-containers, tools or access appear as unavailable in the capture status. They
-do not stop a working radio or cause a radio restart. No remote login or package
-installation is attempted. Local core logs are useful even when registration
-succeeds: AMF/SMF/UPF events help distinguish a radio recovery failure from
-session-context or forwarding problems.
-
-### Using a Separate Core Host
-
-The n28 X310 examples below use three computers. The gNB binds its N2 control
-and N3 user-plane sockets and its iperf3 server to its own LAN address
-(`10.6.61.10` in the example). The nrUE sends traffic to that server through
-its data tunnel. Change the gNB address in both files and check the LAN prefix,
-AMF address, subscriber, slice and DNN against your deployment.
-
-The gNB must reach the AMF on SCTP port 38412 and the UPF on UDP port 2152.
-The UPF must reach the gNB's N3 address. In this example the core host
-(`10.6.61.8`) routes traffic to the AMF (`192.168.70.132`) and UPF
-(`192.168.70.134`). If the gNB has a local Docker bridge with the same
-addresses, check which host receives the packets before starting. The
-profiles leave routing and firewall settings unchanged. The UPF must either
-translate the UE source address or provide a return route to the UE address
-pool from the traffic server. The UE client binds to its tunnel address and
-interface even if the gNB is also reachable over Ethernet.
-
-Use the same revision and run ID on all three hosts. Start the collector on
-the core host first. It needs access to the Docker logs and, with `--pcap`,
-permission to run dumpcap. The core host only needs the Python tools.
-The example stops core collection after ten minutes. Increase `--duration`
-to cover setup, the full experiment and shutdown.
-
-```sh
-# Core host
-python3 tools/flight_test/flight_auxiliary.py --output "$HOME/flight-captures/core" \
-  --run-id takeoff1 --duration 600 --core-logs amf smf upf --pcap
-
-# gNB host, from the repository root
-sudo cmake_targets/ran_build/build/nr-softmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.remote5gc.flight.conf \
-  --flight-run-id takeoff1 --flight-output "$HOME/flight-captures"
-
-# nrUE host, from the repository root
-sudo cmake_targets/ran_build/build/nr-uesoftmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.remote5gc.flight.conf \
-  --flight-run-id takeoff1 --flight-output "$HOME/flight-captures"
-```
-
-Both modems generate their local reports after shutdown. Make the three
-finished directories readable on one host and [build the combined report](#summaries-and-the-combined-timeline)
-with `--gnb`, `--ue` and `--core`. The shared run ID helps identify the files.
-It does not transfer them or align the clocks.
+Collection uses local permissions. It never starts, restarts or reconfigures
+a core component. For a core on another computer, follow
+[Using a Separate Core Host](#using-a-separate-core-host). The gNB cannot
+read remote Docker logs with `logx`. Missing containers, tools or access
+appear as unavailable in the capture status. The radio can continue running.
+AMF, SMF and UPF events help distinguish radio recovery failures from problems
+establishing a session or forwarding data.
 
 ### Automatic Packet Capture
 
@@ -749,39 +833,49 @@ Its output states the 64 MiB scan budget and any truncation, malformed/partial
 lines or unavailable files. Session parents keep their status and recovery
 journal; this command takes an individual attempt.
 
-Add `report` to generate `report/gNBreport.html` or `report/nrUEreport.html`
-automatically inside the completed local capture/session. It includes the local
-role and locally collected core records. The program cannot infer or read a
-peer capture on another host. Copy
-both captures to one analysis host for a combined report. A report-generation
-error is reported separately and does not change the OAI process exit status.
-Automatic generation runs in a separate process with a 1 GiB virtual-memory
-limit. If that limit prevents a large report, the capture remains available;
-regenerate manually on an analysis host with adequate memory. The decoder
-writes PRACH rows as they arrive and reads timing records back from
-`events.csv` to build `radio_timing.csv`. Joining related records still uses
-memory. Reducing the number of plotted points only reduces the display size.
+The shipped profiles include `report`. After each modem stops, the collector
+automatically creates `report/gNBreport.html` or `report/nrUEreport.html`.
+For a combined view of these files, use [the Firefox import](#combine-the-two-html-reports-in-firefox).
+The local report runs in a separate process with a 1 GiB virtual-memory
+limit. A generation failure leaves the modem's exit status and original
+recordings intact. Check `report_status.json` and regenerate on a computer
+with adequate memory. Limiting the number of plotted points does not limit
+the memory needed to decode the recordings.
 
-For a combined offline report, `timeline.py` reads gNB and UE attempts or
-recovery-session directories and optional auxiliary core JSON Lines:
+### Combine Full Recordings
 
-```sh
-python3 tools/flight_test/timeline.py \
-  --gnb /data/FlightTests/gnb-session-directory \
-  --ue /data/FlightTests/ue-session-directory \
-  --core /data/FlightTests/core/auxiliary-run-directory \
-  --output /data/FlightTests/takeoff1-report
-```
+Use this method when you want the separate core logs in the same report,
+need the full CSV and JSONL exports or have older captures. Run it once
+after the experiment on a computer with the flight tools.
 
-Use the actual printed capture directories. `--gnb`, `--ue` and `--core` are
-repeatable. The report finds integrated core logs automatically, including
-older captures with a separate `auxiliary/` directory in each attempt. Use
-`--core` for a separate core host. The output directory must
-be new, outside every input capture, with an existing parent. Inputs remain
-unchanged. The report reads core text/metadata, not packet payloads. With both
-roles selected, `--output GNB_CAPTURE/report` instead places the combined
-`report.html` beside the local gNB report, with its exports under a new
-`combined/` child. Existing combined output is never replaced.
+1. Copy the completed `gnb-session-*` and `ue-session-*` directories to
+   one computer. In this example the copies are named `$HOME/takeoff1/gnb`
+   and `$HOME/takeoff1/ue`. Each directory should contain its own
+   `attempts/` directory. If you recorded a separate core, copy the
+   **specific** `auxiliary-*` directory printed by `flight_auxiliary.py` as
+   `$HOME/takeoff1/core`. Its `auxiliary-*.log` files must be directly inside.
+2. From the repository root, run the command below. **Omit the `--core`
+   line when the core ran on the gNB or you skipped the separate collector.**
+   The report finds the gNB's local core logs automatically.
+
+   ```sh
+   python3 tools/flight_test/timeline.py \
+     --gnb "$HOME/takeoff1/gnb" \
+     --ue "$HOME/takeoff1/ue" \
+     --core "$HOME/takeoff1/core" \
+     --output "$HOME/takeoff1/report"
+   ```
+
+3. Open `$HOME/takeoff1/report/report.html`. The output directory must be
+   new and its parent must exist. To put the combined report beside the
+   existing local gNB report instead, use `--output "$HOME/takeoff1/gnb/report"`.
+   This writes `report.html` and places the exports in `combined/`. Existing
+   combined output is never overwritten.
+
+The tool also accepts individual attempts and repeated `--gnb`, `--ue` and
+`--core` arguments. It reads core text and metadata and leaves packet payloads
+untouched. To rebuild just one role, supply only its input and choose a new
+output directory. The resulting standalone file is named `report.html`.
 
 Synchronize host clocks before recording when possible. For one separate
 core with a measured, stable clock difference, pass `--core-clock-ahead-ms`

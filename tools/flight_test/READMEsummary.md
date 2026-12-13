@@ -1,34 +1,93 @@
 # Flight Test Quick Guide
 
-Use the same source commit for the gNB and nrUE. The n28 X310 flight examples
-and capability XML are in
-[`targets/PROJECTS/GENERIC-NR-5GC/CONF`](../../targets/PROJECTS/GENERIC-NR-5GC/CONF).
-Adapt the radio/core addresses and example subscriber to your installation.
-The core must already be running and its subscriber must match the UE.
+## Run a Flight Test With Two or Three Computers
 
-Run from the **repository root**; the UE example references the capability XML
-relative to that directory:
+Choose **A** or **B** below. Both use the normal OAI modem commands with just
+`-O`. The [n28 X310 profiles](../../targets/PROJECTS/GENERIC-NR-5GC/CONF)
+enable logging, filtered packet capture, automatic recovery, continuous RX gain
+control, relative TX power control, bidirectional iperf3 traffic at 1.1 Mbit/s
+per direction and local HTML reports.
 
-```sh
-# gNB, with core containers on this host
-sudo cmake_targets/ran_build/build/nr-softmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.flight.conf \
-  --flight logx pcap report recovery traffic \
-  --flight-run-id takeoff1 --flight-traffic-bind 192.168.70.129
+**Before you start**, use the same commit on both radio computers. Run each
+command from the repository root so the nrUE finds `uecap.n28.siso.5MHz.xml`.
+Check the USRP settings, RF connections and power limits for your setup.
+Start the 5G core and match the UE subscriber, DNN and slice to it. Check
+Python 3, iperf3 and dumpcap on both radio computers. Leave port 5201
+free on the gNB. See the
+[first-run checks](README.md#before-the-first-run) for details.
 
-# nrUE, on the other host
-sudo cmake_targets/ran_build/build/nr-uesoftmodem \
-  -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.flight.conf \
-  --flight log pcap report recovery traffic \
-  --flight-run-id takeoff1 --flight-traffic-peer 192.168.70.129 \
-  --flight-traffic-direction both --flight-traffic-rate 1.1M
-```
+### A. The gNB and Core Share a Computer
 
-Replace `192.168.70.129` with the gNB-host address reachable through your core's
-UE data path. To run your own iperf3, remove `traffic` and its `flight-traffic-*`
-options from both commands. Avoid an existing iperf3 listener on port 5201 when
-using automatic traffic. Both directions offer 1.1 Mbit/s each in this example.
-See [traffic details](README.md#automatic-udp-traffic).
+1. Check the AMF address (`192.168.70.132` here). The gNB's
+   `flight-traffic-bind` and the nrUE's `flight-traffic-peer` must both
+   point to the reachable gNB address (`192.168.70.129` here).
+2. Start the gNB. Its `logx` setting collects AMF, SMF and UPF logs locally.
+   You can skip `flight_auxiliary.py`.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-softmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.flight.conf
+   ```
+
+3. Once the gNB connects to the AMF, start the nrUE on the other computer.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-uesoftmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.flight.conf
+   ```
+
+### B. The Core Runs on a Third Computer
+
+1. Replace `10.6.61.10` in both `remote5gc` profiles with the **gNB's LAN
+   address**. Check the prefix and [routes to the AMF and UPF](README.md#using-a-separate-core-host).
+   The UE reaches the gNB through its data tunnel.
+2. On the **core computer** only, use the same `tools/flight_test/` directory
+   and run the following command from its repository root if you want core
+   logs and packets. It records for 600 seconds from launch.
+   Allow enough time for startup and shutdown. Ctrl-C ends collection early.
+
+   ```sh
+   sudo python3 tools/flight_test/flight_auxiliary.py \
+     --output "$HOME/flight-captures/core" --run-id takeoff1 \
+     --duration 600 --core-logs amf smf upf --pcap
+   ```
+
+3. Start the gNB on its own computer.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-softmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.n28.25prb.x310.remote5gc.flight.conf
+   ```
+
+4. Once the gNB connects to the AMF, start the nrUE.
+
+   ```sh
+   sudo cmake_targets/ran_build/build/nr-uesoftmodem \
+     -O targets/PROJECTS/GENERIC-NR-5GC/CONF/nrue.n28.25prb.x310.remote5gc.flight.conf
+   ```
+
+### Check the Connection and Combine the Reports
+
+1. Look for an IP on `oaitun_ue1` and nonzero `[TRAFFIC]` receiver rates
+   on both computers. The gNB receives uplink traffic and the nrUE receives downlink traffic.
+2. Press Ctrl-C on the nrUE, then on the gNB, then on the separate collector
+   if still running. Wait for the commands to finish. Both modems print the
+   path to their HTML file under `cmake_targets/log/FlightTests/YYYY-MM-DD/`.
+3. Copy `report/gNBreport.html` and `report/nrUEreport.html` to your laptop.
+   Open **gNBreport.html** in Firefox, click **Import nrUE Report** and
+   select **nrUEreport.html**. Click **Save Combined Report** to download
+   a standalone **report.html**. You can reopen it offline.
+4. The browser combines the plotted data, including any core logs collected
+   on the gNB. For a third computer's logs, keep the `auxiliary-*` directory
+   printed by the collector and both complete modem session directories.
+   Follow [Combine Full Recordings](README.md#combine-full-recordings) to include them.
+
+For another test, append `--flight-run-id takeoff2` to both modem commands
+and change the separate collector's label to `--run-id takeoff2`. Matching
+labels help you select the files. Check the clocks before the test because
+the report uses each computer's UTC time to align the recordings.
+
+### Optional Settings
 
 | Selection | What You Get |
 |---|---|
@@ -39,67 +98,26 @@ See [traffic details](README.md#automatic-udp-traffic).
 | `recovery` | Automatic process recovery under the documented conditions. |
 | `traffic` | Automatic iperf3 and receiver-delivery measurements. |
 
-Order does not matter. Every enabled run prints and saves a summary automatically.
-The same selections can be stored in the top-level config, for example
-`flight = "logx pcap report recovery";`. CLI values override config values.
-[Feature rules](README.md#quick-start-and-flight-features).
+The command-line `--flight` list replaces the config's feature list. To use
+your own iperf3, remove `traffic` from both configs. If iperf3 is missing or
+incompatible, automatic traffic prevents modem startup. See
+[traffic settings](README.md#automatic-udp-traffic).
 
-For just AMF logs, add `--flight-core-logs amf`; explicit sources replace the
-three defaults. `amf smf upf`, `amf,smf,upf` and the equivalent `docker:oai-...`
-list are accepted. Any `flight-core-*` option also enables core collection.
-A remote core needs the standalone collector on that machine; `logx` does not
-log in remotely. [Core collection](README.md#core-logs-and-packet-capture).
+Use `--flight-core-logs amf` for AMF only. An explicit list replaces the
+three defaults. See [core log options](README.md#core-logs-and-packet-capture).
+Packet capture stops at its quota (512 MiB or one hour by default).
+Keep packet files private. See [capture options](README.md#automatic-packet-capture).
 
-For **three computers**, use `gnb.n28.25prb.x310.remote5gc.flight.conf` and
-`nrue.n28.25prb.x310.remote5gc.flight.conf` in the same configuration folder.
-They enable logging, recovery, local HTML reports and bidirectional traffic.
-Check the routes to the core first. [Three-host commands](README.md#using-a-separate-core-host).
-
-`--flight-pcap-profile all` captures every packet instead of the default filter.
-Radio sample traffic can fill its quota quickly. Any `flight-pcap-*` option
-implicitly enables capture; custom interface/filter values override defaults.
-Defaults: 512 MiB, eight files, 3600 seconds, full packets up to 262144 bytes.
-Increase the byte/time limits for longer captures; a quota stops capture without
-overwriting previous files. [Capture options](README.md#automatic-packet-capture).
-
-`--flight-recovery-stall` defaults to 10 seconds: it bounds a lack of progress
-in local radio processing, not a weak-signal interval. `--flight-recovery-attempt`
-defaults to 120 seconds: it bounds acquiring/restoring protocol context after
-synchronization or context loss. It stops during cell search and starts again
-when the UE synchronizes. Packet loss alone does not start either timer.
+`--flight-recovery-stall` watches for local radio processing to stop making
+progress. The default wait is 10 seconds. `--flight-recovery-attempt` gives
+the nrUE 120 seconds by default to establish or restore its connection after
+synchronization or loss of protocol context. It stops during cell search and
+starts again when the nrUE synchronizes. Packet loss alone does not start either timer.
 In **Watchdog and Restart Times**, check Shutdown for the time the modem
 took to exit and Retry Wait for the delay still left after cleanup.
 [Recovery conditions](README.md#automatic-ue-recovery).
 
-Output defaults to `cmake_targets/log/FlightTests/YYYY-MM-DD`; the terminal
-prints the actual capture directory. Override with `--flight-output PATH`.
-Open the local `report/gNBreport.html` or `report/nrUEreport.html` in Firefox.
-The automatic report contains the local role/core evidence. To compare both
-endpoints, make their captures accessible on one analysis host and run:
-
-```sh
-python3 tools/flight_test/timeline.py \
-  --gnb /data/FlightTests/gnb-session-directory \
-  --ue /data/FlightTests/ue-session-directory \
-  --core /data/FlightTests/core/auxiliary-run-directory \
-  --output /data/FlightTests/takeoff1-report
-```
-
-Omit `--core` when the core logs are already inside the gNB capture. The output
-directory must be new. The graphs use elapsed recording time by default, with
-an option to show UTC. Enter an actual scenario start if you want scenario-relative
-zero; the report does not guess it. Cross-host UTC alignment is unverified.
-Expand each graph's help for metric meaning, sampling and missing-data details.
-Automatic reporting uses a separate process with a 1 GiB virtual-memory limit;
-if it cannot finish, regenerate manually on an analysis host with adequate memory.
-Plot limits do not cap decoding memory. Omitted Families lists measurement/event
-families absent from the display, separately from missing source observations.
-Connection and Radio Events appears first. Recovery and Automatic Gain-Control
-Actions appears last, with yellow titles for AGC rows. Inspect points for reasons
-and requested versus recorded results; a submitted request is not confirmed
-actuation. Each plot has independent Hide All/Show All controls.
-For a combined report beside the local gNB report, use
-`--output GNB_CAPTURE/report`
-with both `--gnb` and `--ue`: the combined HTML is `report/report.html`, and its
-exports are under `report/combined/`. Existing combined output is never overwritten.
-[Summary and report details](README.md#summaries-and-the-combined-timeline).
+Use `--flight-output` to choose another output directory. Each session
+also saves `summary.txt` and `summary.json`. Open a graph's help for units,
+sampling and missing values. If an HTML report is missing, check
+`report_status.json` and [regenerate it from the recordings](README.md#combine-full-recordings).
