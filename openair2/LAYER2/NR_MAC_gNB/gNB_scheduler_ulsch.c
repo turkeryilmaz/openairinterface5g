@@ -688,6 +688,7 @@ static void reset_ul_harq_list(NR_UE_sched_ctrl_t *sched_ctrl)
     sched_ctrl->ul_harq_processes[i].feedback_slot = -1;
     sched_ctrl->ul_harq_processes[i].round = 0;
     sched_ctrl->ul_harq_processes[i].is_waiting = false;
+    sched_ctrl->ul_harq_processes[i].crc_pending = false;
   }
 }
 
@@ -717,14 +718,6 @@ static void handle_nr_ul_harq(nr_cell_sched_t *cell, NR_UE_info_t *UE, rnti_t rn
   int8_t harq_pid = sched_ctrl->feedback_ul_harq.head;
   LOG_D(NR_MAC, "Comparing crc harq_id vs feedback harq_pid = %d %d\n", crc_harq_id, harq_pid);
   if (crc_harq_id != harq_pid) {
-    /* CRC arrived out of grant order (e.g. Aerial batch delivery). Check
-     * is_waiting to distinguish a legitimately pending out-of-order PID from
-     * a truly fake one; avoid incorrectly draining preceding entries. */
-    if (crc_harq_id < 0 || crc_harq_id >= NR_MAX_HARQ_PROCESSES
-        || !sched_ctrl->ul_harq_processes[crc_harq_id].is_waiting) {
-      LOG_W(NR_MAC, "Unexpected ULSCH HARQ PID %d (have %d) for RNTI 0x%04x\n", crc_harq_id, harq_pid, rnti);
-      return;
-    }
     LOG_D(NR_MAC, "Out-of-order CRC for HARQ PID %d (head=%d) for RNTI 0x%04x\n", crc_harq_id, harq_pid, rnti);
     id_list_remove(&sched_ctrl->feedback_ul_harq, crc_harq_id);
     harq_pid = crc_harq_id;
@@ -991,8 +984,7 @@ static void nr_rx_ra_sdu_rx(gNB_MAC_INST *mac,
   return;
 }
 
-static void nr_ul_harq_cleanup_stale(const nr_cell_sched_t *cell, NR_UE_info_t *UE,
-                                     frame_t frame, slot_t slot)
+static void nr_ul_harq_cleanup_stale(const nr_cell_sched_t *cell, NR_UE_info_t *UE, frame_t frame, slot_t slot, int rx_pid)
 {
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   const int slots_per_frame = cell->frame_structure.numb_slots_frame;
@@ -1006,7 +998,8 @@ static void nr_ul_harq_cleanup_stale(const nr_cell_sched_t *cell, NR_UE_info_t *
   const int abs_slot = frame * slots_per_frame + slot;
 
   int harq_pid = sched_ctrl->feedback_ul_harq.head;
-  while (harq_pid >= 0) {
+  // Age is measured from the DCI. A long scheduling delay must not expire the PUSCH we just received.
+  while (harq_pid >= 0 && harq_pid != rx_pid) {
     NR_UE_ul_harq_t *harq = &sched_ctrl->ul_harq_processes[harq_pid];
     int expected = harq->feedback_frame * slots_per_frame + harq->feedback_slot;
     int delta = abs_slot - expected;
@@ -1024,6 +1017,7 @@ static void nr_ul_harq_cleanup_stale(const nr_cell_sched_t *cell, NR_UE_info_t *
           harq->feedback_slot);
     id_list_pop_front(&sched_ctrl->feedback_ul_harq);
     harq->is_waiting = false;
+    harq->crc_pending = false;
     harq->feedback_slot = -1;
     if (harq->round >= cell->ul_bler.harq_round_max - 1)
       abort_nr_ul_harq(UE, harq_pid);
@@ -1035,6 +1029,37 @@ static void nr_ul_harq_cleanup_stale(const nr_cell_sched_t *cell, NR_UE_info_t *
   }
 }
 
+static bool matches_ul_grant(const nr_cell_sched_t *cell,
+                             const NR_UE_info_t *UE,
+                             uint8_t pid,
+                             frame_t frame,
+                             slot_t slot,
+                             bool is_crc)
+{
+  if (pid >= NR_MAX_HARQ_PROCESSES || UE->pcell != cell)
+    return false;
+  if (cell->radio_config.disable_harq)
+    return true;
+
+  // After random access the same PID may already belong to a different PUSCH.
+  const NR_UE_ul_harq_t *harq = &UE->UE_sched_ctrl.ul_harq_processes[pid];
+  const bool pending = is_crc ? harq->crc_pending : harq->is_waiting;
+  if (pending && harq->sched_pusch.frame == frame && harq->sched_pusch.slot == slot)
+    return true;
+
+  LOG_D(NR_MAC,
+        "%4d.%2d UE %04x: ignoring %s for UL HARQ PID %d (PUSCH %d.%d, pending %d)\n",
+        frame,
+        slot,
+        UE->rnti,
+        is_crc ? "CRC" : "RX_DATA",
+        pid,
+        harq->sched_pusch.frame,
+        harq->sched_pusch.slot,
+        pending);
+  return false;
+}
+
 static void _nr_rx_sdu_crc(gNB_MAC_INST *gNB_mac,
                            nr_cell_sched_t *cell,
                            const frame_t frameP,
@@ -1043,10 +1068,9 @@ static void _nr_rx_sdu_crc(gNB_MAC_INST *gNB_mac,
                            const nfapi_nr_crc_t *crc)
 {
   NR_UE_sched_ctrl_t *UE_scheduling_control = &UE->UE_sched_ctrl;
-  if (crc->harq_id < 0) {
-    LOG_E(NR_MAC, "UE %04x received ULSCH when feedback UL HARQ %d (unexpected ULSCH transmission)\n", UE->rnti, crc->harq_id);
+  if (!matches_ul_grant(cell, UE, crc->harq_id, frameP, slotP, true))
     return;
-  }
+  UE_scheduling_control->ul_harq_processes[crc->harq_id].crc_pending = false;
 
   // if not missed detection (10dB threshold for now)
   if (crc->rssi > 0) {
@@ -1109,10 +1133,9 @@ static void _nr_rx_sdu_rx(gNB_MAC_INST *gNB_mac,
                           int *num_data_ind,
                           rnti_t *rlc_rnti)
 {
-  if (rx->harq_id < 0) {
-    LOG_E(NR_MAC, "UE %04x received ULSCH when feedback UL HARQ %d (unexpected ULSCH transmission)\n", UE->rnti, rx->harq_id);
+  if (!matches_ul_grant(cell, UE, rx->harq_id, frameP, slotP, false))
     return;
-  }
+
   // nFAPI unpacking yields a non-NULL pdu with zero length on CRC failure
   const bool crc_ok = rx->pdu && rx->pdu_length > 0;
   if (crc_ok) {
@@ -1132,7 +1155,7 @@ static void _nr_rx_sdu_rx(gNB_MAC_INST *gNB_mac,
       T_BUFFER(rx->pdu, rx->pdu_length));
 
   UE->mac_stats.ul.total_bytes += rx->pdu_length;
-  nr_ul_harq_cleanup_stale(cell, UE, frameP, slotP);
+  nr_ul_harq_cleanup_stale(cell, UE, frameP, slotP, rx->harq_id);
   // TODO: the only reason this is here is that nr_process_mac_pdu() needs HARQ
   // PDU for power control -- can we move this to the sending side?
   // ideally, free the HARQ process in CRC handling.
@@ -2548,6 +2571,7 @@ void post_process_ulsch(gNB_MAC_INST *nr_mac,
     cur_harq->feedback_frame = pusch->frame;
     cur_harq->feedback_slot = pusch->slot;
     cur_harq->is_waiting = true;
+    cur_harq->crc_pending = true;
   }
 
   /* Statistics */

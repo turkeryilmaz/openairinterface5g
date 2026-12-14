@@ -645,6 +645,7 @@ typedef struct NR_UE_ul_harq {
   bool is_waiting;
   uint8_t ndi;
   uint8_t round;
+  bool crc_pending; ///< A CRC may follow RX_DATA until the process is reset or scheduled again.
   uint16_t feedback_frame;
   uint16_t feedback_slot;
 
