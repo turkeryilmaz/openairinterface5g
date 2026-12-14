@@ -805,7 +805,6 @@ void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
             symbol,
             freq_index,
             rapid_check.num_valid_rapids);
-      NR_SCHED_UNLOCK(&nr_mac->sched_lock);
       return;
     } else {
       LOG_D(NR_MAC,
