@@ -24,6 +24,10 @@ add_library(ldpc MODULE
 )
 set_target_properties(ldpc PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(ldpc PRIVATE ldpc_segment ldpc_segment_common)
+# The UE may load an accelerator first. Keep calls inside the CPU library bound to its own decoder.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(ldpc PRIVATE "LINKER:-Bsymbolic-functions")
+endif()
 
 add_dependencies(ldpctest ldpc ldpc_orig)
 add_dependencies(nr-softmodem ldpc ldpc_orig)

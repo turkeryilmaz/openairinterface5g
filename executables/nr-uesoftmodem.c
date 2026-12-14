@@ -256,6 +256,10 @@ int main(int argc, char **argv)
 
   int ret_loader = load_nrLDPC_coding_interface(NULL, &nrLDPC_coding_interface, 32);
   AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  // Accelerators may store soft bits by HARQ ID. Common grants have no such ID, so use the CPU decoder with the worker's buffer.
+  nrLDPC_coding_interface_t common_ldpc = {0};
+  ret_loader = load_nrLDPC_coding_interface("", &common_ldpc, 2 * NR_MAX_HARQ_PROCESSES + NR_MAX_SLOTS_PER_FRAME);
+  AssertFatal(ret_loader == 0, "error loading CPU LDPC library\n");
 
   // strdup to put the sring in the core file for post mortem identification
   char *pckg = strdup(OAI_PACKAGE_VERSION);
@@ -269,6 +273,7 @@ int main(int argc, char **argv)
       nrPHY_vars_UE_g[inst][CC_id] = calloc_or_fail(1, sizeof(*nrPHY_vars_UE_g[inst][CC_id]));
       // All instances use the same coding interface
       nrPHY_vars_UE_g[inst][CC_id]->nrLDPC_coding_interface = nrLDPC_coding_interface;
+      nrPHY_vars_UE_g[inst][CC_id]->common_dlsch_decoder = common_ldpc.nrLDPC_coding_decoder;
     }
   }
 
@@ -462,6 +467,7 @@ int main(int argc, char **argv)
 
   nrue_ru_end();
 
+  free_nrLDPC_coding_interface(&common_ldpc);
   free_nrLDPC_coding_interface(&nrLDPC_coding_interface);
 
   time_manager_finish();
