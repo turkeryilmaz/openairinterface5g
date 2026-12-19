@@ -59,13 +59,13 @@ static void nr_pdcp_entity_recv_pdu(nr_pdcp_entity_t *entity,
   unsigned char    *buffer = (unsigned char *)_buffer;
   nr_pdcp_sdu_t    *sdu;
   int              rcvd_sn;
-  uint32_t         rcvd_hfn;
+  int rcvd_hfn;
   uint32_t         rcvd_count;
   int              header_size;
   int              integrity_size;
   int              sdap_header_size = 0;
   int              rx_deliv_sn;
-  uint32_t         rx_deliv_hfn;
+  int rx_deliv_hfn;
 
   if (entity->entity_suspended) {
     LOG_W(PDCP,
@@ -133,7 +133,7 @@ static void nr_pdcp_entity_recv_pdu(nr_pdcp_entity_t *entity,
     rcvd_hfn = rx_deliv_hfn;
   }
 
-  rcvd_count = (rcvd_hfn << entity->sn_size) | rcvd_sn;
+  rcvd_count = ((uint32_t)rcvd_hfn << entity->sn_size) | rcvd_sn;
 
   nr_pdcp_integrity_data_t msg_integrity = { 0 };
 
@@ -165,7 +165,8 @@ static void nr_pdcp_entity_recv_pdu(nr_pdcp_entity_t *entity,
     }
   }
 
-  if (rcvd_count < entity->rx_deliv || rx_list_has(entity, rcvd_count)) {
+  /* At HFN 0, a PDU from the previous hyperframe falls before COUNT 0. */
+  if (rcvd_hfn < 0 || rcvd_count < entity->rx_deliv || rx_list_has(entity, rcvd_count)) {
     /* 1280 ms = 128 frames @ 10 ms, to match MAC cadence */
     if (entity->pdu_discarded != 0 && entity->t_current > entity->t_log_pdu_discard + 1280) {
       LOG_W(PDCP, "%d NR PDU discarded (rcvd_count < rx_deliv or duplicate)\n", entity->pdu_discarded);
